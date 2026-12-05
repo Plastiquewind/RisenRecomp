@@ -1,10 +1,13 @@
-# android-port-template
+# RisenRecomp
 
-A starting point for an Android ARM64 port of a 32-bit Windows Direct3D 9 game by static recompilation: the game's
-x86 code is lifted to C, compiled for ARM64 together with a Win32 / Direct3D 9 host, and packaged with a launcher
-into an APK. No x86 emulator runs on the phone. The player supplies their own copy of the game.
+An Android ARM64 port of Risen (Piranha Bytes, 2009), a 32-bit Windows Direct3D 9 game, by static recompilation: the
+game's x86 code is lifted to C, compiled for ARM64 together with a Win32 / Direct3D 9 host, and packaged with a
+launcher into an APK. No x86 emulator runs on the phone. The player supplies their own copy of the game; none of its
+files are in this repository or in the APK.
 
-This repository holds the game-specific skeleton. Everything shared lives in six repositories, held here under
+Status: the skeleton is named and builds with no game lifted yet. Lifting and the game layer are still to do.
+
+The repository began from `android-port-template`. It holds the game-specific skeleton. Everything shared lives in six repositories, held here under
 `ext/` as git subtrees:
 
 | Folder | Repository | Role |
@@ -43,36 +46,37 @@ layer with hooks.
 | `.github/workflows/issue-language.yml` | Asks for English on issues in other languages and closes them after 7 days (`.github/scripts/issue_language.mjs`) |
 | `.github/workflows/issue-duplicates.yml` | Points new issues at earlier reports of the same thing with a comment and a `possible duplicate` label; never closes. Uses GitHub Models with the workflow's own token (`.github/scripts/issue_duplicates.mjs`) |
 
-## Starting a port
+## Identity (set; keep stable once released)
 
-1. **Create the repository** from this template ("Use this template" on GitHub) and clone it.
-2. **Name it.** Replace `com.example.port` (the manifest, the Java folder `android/app/src/com/example/port`,
-   `port_game.h`'s `PORT_JAVA_PACKAGE` and `PORT_JNI`, `port.json`'s `activity`), the library and APK names
-   (`build.json`, `PortConfig.LIBRARY`), the TODOs of `port_game.h`, `PortConfig.java` and `port.json`,
-   and `OWNER/NAME` in `.github/ISSUE_TEMPLATE/config.yml` (the issue forms' search link).
-   `PortCrypto`'s key alias and magic values become part of what the game stores: fix them before the first
-   release and never change them afterwards.
-3. **Set up this machine:** Windows x64, Python 3.11+ (`pip install pefile capstone unicorn pyelftools`), the
+- Java package and application id: `com.risenrecomp.port`. It cannot change after the first public release.
+- Native library `librisen.so` (`build.json` `library`, `PortConfig.LIBRARY`); APK `risen.apk`.
+- Log tag `RIsen`, log `risen.log`, crash file `risen-crash.txt`; storage `/sdcard/Risen`.
+- `PortCrypto`'s key alias and magic values become part of what the game stores: never change them after the first
+  release.
+
+## Building
+
+1. **Set up this machine:** Windows x64, Python 3.11+ (`pip install pefile capstone unicorn pyelftools`), the
    Android SDK (build-tools 36.0.0, platform android-37.0, NDK 27.2.12479018, CMake), a JDK 17+, Git for Windows and
    the Vulkan SDK's `glslangValidator`. Copy `local.example.json` to `local.json` for anything not found on its own.
-4. **Check the toolchain:** `python tools/check_toolchain.py`. The first run fetches and builds the native
+2. **Check the toolchain:** `python tools/check_toolchain.py`. The first run fetches and builds the native
    libraries (about half an hour); the APK it makes installs, and its launcher opens.
-5. **Analyse and lift the game.** Find function starts in the executable and its DLLs with the lifter's analysis
+3. **Analyse and lift the game.** Find function starts in the executable and its DLLs with the lifter's analysis
    tools (`ext/x86-recomp-lifter/README.md`), list the modules in `config/modules.json` (name, file, sha256,
    base, exe), and lift them into `generated/` with a driver of your own around `lift_game.collect_functions` and
    `emit_functions` (the Arkham City port's `tools/lift_arkham.py` is one). Then
    `python ext/android-port-build/tools/make_pe_tables.py`.
-6. **Fill in the game layer** (`ext/android-win32-d3d9-host/README.md`): registry values, DLL aliases, files to
+4. **Fill in the game layer** (`ext/android-win32-d3d9-host/README.md`): registry values, DLL aliases, files to
    hide, text replacements, the frame and state hooks, wraps of game functions.
-7. **Build and run:**
+5. **Build and run:**
 
    ```powershell
    python ext/android-port-build/tools/build_apk.py
-   adb install -r --no-incremental build/apk/game.apk
+   adb install -r --no-incremental build/apk/risen.apk
    ```
 
    The host logs to `userdata/<PORT_LOG_FILE>` in the app's external files and to logcat under `PORT_LOG_TAG`.
-8. **Release:** tag `vMAJOR.MINOR[.PATCH][-dev|-alpha|-beta|-rc]`, build with the release key (`PORT_KEYSTORE`,
+6. **Release:** tag `vMAJOR.MINOR[.PATCH][-dev|-alpha|-beta|-rc]`, build with the release key (`PORT_KEYSTORE`,
    see `ext/android-port-build/README.md`), publish a GitHub release with the APK, and set `app.github` in
    `port.json` for the launcher's update checks (`ext/android-port-launcher/docs/UPDATES.md`).
 

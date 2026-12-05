@@ -2,7 +2,7 @@
 # if there is one, else the launcher's (ext/android-port-launcher). On every release change it rebuilds update.json from the releases
 # that are not pre-releases (each APK is read once; versions.json caches what was read) and attaches
 # both files to GitHub's latest release. The launcher reads
-#   https://github.com/OWNER/NAME/releases/latest/download/update.json
+#   https://github.com/Plastiquewind/RisenRecomp/releases/latest/download/update.json
 name: Update manifest
 
 on:
