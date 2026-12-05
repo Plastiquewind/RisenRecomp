@@ -56,9 +56,9 @@
           "title": "Game data",
           "folder": "{storage}/game",
           "fixed": false,
-          "marker": "System/Risen.exe",
+          "marker": "bin/Risen.exe",
           "required": [
-            "System/Risen.exe"
+            "bin/Risen.exe"
           ],
           "mount": true
         }
@@ -149,6 +149,6 @@
     }
   ],
   "hints": {
-    "gameFiles": "Choose the folder of the installed PC game that contains System\\Risen.exe."
+    "gameFiles": "Choose the folder of the installed PC game that contains bin\\Risen.exe."
   }
 }

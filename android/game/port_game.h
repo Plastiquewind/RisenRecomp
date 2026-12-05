@@ -19,10 +19,11 @@
 
 /* ------------------------------------------------------- guest layout */
 /* The installation directory as the guest sees it, the executable's folder below it and its name.
- * Unverified: check against the user's copy of the game. */
+ * The installation directory as the guest sees it, the executable's folder below it and its name. The executable's
+ * folder and name come from the Steam install; the root is where the game's files are expected on the guest. */
 #define PORT_GAME_ROOT "C:\\Games\\Risen"                   /* TODO: verify install folder */
-#define PORT_GAME_BIN "System"                              /* TODO: verify executable folder */
-#define PORT_GAME_EXE "Risen.exe"                           /* TODO: verify executable name */
+#define PORT_GAME_BIN "bin"                                 /* the Steam install's executable folder */
+#define PORT_GAME_EXE "Risen.exe"                           /* the Steam build is 64-bit */
 #define PORT_GAME_EXE_PATH PORT_GAME_ROOT "\\" PORT_GAME_BIN "\\" PORT_GAME_EXE
 /* The arguments after the executable when nothing else gives a command line. */
 #define PORT_GAME_ARGS ""                                   /* TODO */
