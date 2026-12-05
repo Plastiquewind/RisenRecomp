@@ -1,98 +1,145 @@
-# RisenRecomp
+# Risen for Android
 
-An Android ARM64 port of Risen (Piranha Bytes, 2009), a 32-bit Windows Direct3D 9 game, by static recompilation: the
-game's x86 code is lifted to C, compiled for ARM64 together with a Win32 / Direct3D 9 host, and packaged with a
-launcher into an APK. No x86 emulator runs on the phone. The player supplies their own copy of the game; none of its
-files are in this repository or in the APK.
+Native Android ARM64 port of **Risen** (PC, 2009, Piranha Bytes), built by statically recompiling the original
+32-bit x86 executable and its DLLs to C, compiling that C for AArch64 with the Android NDK, and supplying an Android
+Win32 / Direct3D 9 compatibility host. Direct3D 9 runs on Vulkan through DXVK, on the device's driver or a bundled
+Mesa Turnip. No x86 emulator runs on the phone.
 
-Status: the skeleton is named and builds with no game lifted yet. Lifting and the game layer are still to do.
+> **Work in progress.** The project is at its start: the Android skeleton is named and builds, but no game code is
+> lifted yet. Nothing here plays Risen today.
 
-The repository began from `android-port-template`. It holds the game-specific skeleton. Everything shared lives in six repositories, held here under
-`ext/` as git subtrees:
+**Bring your own game.** The port needs your own PC copy of Risen. This repository contains the port, its build
+tools and pinned dependencies. Original executables, DLLs, game assets, the analysis of the game's code and the C
+generated from it are not part of it, and they never go into the APK.
 
-| Folder | Repository | Role |
-| --- | --- | --- |
-| `ext/android-win32-d3d9-host` | [android-win32-d3d9-host](https://github.com/Plastiquewind/android-win32-d3d9-host) | The Win32 / Direct3D 9 host the lifted code calls |
-| `ext/android-port-native-libs` | [android-port-native-libs](https://github.com/Plastiquewind/android-port-native-libs) | DXVK with its Android WSI and bridge, Mesa Turnip, vkd3d-shader, OpenAL Soft (built from pinned sources) |
-| `ext/x86-recomp-lifter` | [x86-recomp-lifter](https://github.com/Plastiquewind/x86-recomp-lifter) | The x86-to-C lift and the passes over the lifted code |
-| `ext/android-port-launcher` | [android-port-launcher](https://github.com/Plastiquewind/android-port-launcher) | The launcher (game files, renderer choice, options, updates) |
-| `ext/android-port-app` | [android-port-app](https://github.com/Plastiquewind/android-port-app) | Shared Java for the game's activity |
-| `ext/android-port-build` | [android-port-build](https://github.com/Plastiquewind/android-port-build) | The build, packaging and device tools |
+This is an unofficial fan project, not affiliated with or endorsed by Piranha Bytes or the other rights holders of
+Risen. The game and its content belong to their respective owners.
 
-[android-port-devkit](https://github.com/Plastiquewind/android-port-devkit) holds the architecture and the pitfalls
-shared by every port, and a Claude Code plugin with skills for the whole workflow (starting a port, analysis and
-lift, the device loop, crash triage, re-lifting, Win32 shims, profiling, releases):
+## Status and priorities
 
+1. **Lift the game.** Analyse the executable and its DLLs, lift them to C, and write the game layer.
+2. **Turnip.** DXVK on Mesa's Turnip driver (Adreno GPUs) is the renderer the port is built and tuned for.
+3. **A physical controller.** The game is played with a gamepad: a handheld's built-in controls or a connected
+   controller.
+
+Everything else is secondary for now: other GPUs and drivers (the system Vulkan driver, OpenGL ES), and touch
+controls.
+
+## Requirements
+
+- Windows 10 or 11 (x64) with your PC copy of Risen installed.
+- Python 3.11 or newer (`pip install pefile capstone unicorn pyelftools`).
+- Android SDK with build-tools 36.0.0, platform android-37.0, CMake and NDK 27.2.12479018; a JDK 17 or newer.
+- Git for Windows (meson calls its POSIX tools), and the [Vulkan SDK](https://vulkan.lunarg.com/) for
+  `glslangValidator` (the shader compiler for DXVK).
+
+## Configure
+
+The tools find the SDK through `ANDROID_SDK_ROOT` and the JDK through `JAVA_HOME`. When something lives elsewhere,
+copy `local.example.json` to `local.json` (gitignored) and set only what is not found.
+
+```powershell
+$env:ANDROID_SDK_ROOT = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+$env:JAVA_HOME = "C:\Path\To\JDK"
 ```
-/plugin marketplace add Plastiquewind/android-port-devkit
-/plugin install android-port-devkit@android-port-devkit
-```
 
-The [Batman: Arkham City Android port](https://github.com/Plastiquewind/BatmanArkhamCityRecomp) is a complete port
-built this way: look there for a full game activity, touch controls, a lift driver, Steam emulation and a game
-layer with hooks.
+## Build the APK
 
-## What is here
+1. **Check the toolchain** (the first run takes about 30 minutes, it fetches and builds the native libraries):
 
-| Path | What |
-| --- | --- |
-| `android/game/` | The game layer: `port_game.h` (paths, executable, log names, Java package, Steam app id), `game.c` (tables and hooks), `build.json` (library and APK names, wraps, optimisation lists), `pe_tables.inc` (generated after the lift) |
-| `android/app/` | The manifest, placeholder icons, and a minimal `GameActivity` (surface, start, status, keys, FPS overlay), `PortConfig` and `PortCrypto` (Win32 protected data) |
-| `android/port.json` | The launcher's description of the port |
-| `config/modules.json` | The modules to lift (empty until you add them) |
-| `tools/check_toolchain.py` | Builds the APK with no game lifted yet |
-| `.github/workflows/update-manifest.yml` | Builds `update.json` for the launcher's update checks on every release |
-| `.github/ISSUE_TEMPLATE/` | Bug and feature forms that ask for English, the device, version and renderer, and a search of existing issues first |
-| `.github/workflows/issue-language.yml` | Asks for English on issues in other languages and closes them after 7 days (`.github/scripts/issue_language.mjs`) |
-| `.github/workflows/issue-duplicates.yml` | Points new issues at earlier reports of the same thing with a comment and a `possible duplicate` label; never closes. Uses GitHub Models with the workflow's own token (`.github/scripts/issue_duplicates.mjs`) |
+   ```powershell
+   python tools/check_toolchain.py     # build/apk/risen.apk, with no game code yet
+   ```
 
-## Identity (set; keep stable once released)
+   It builds a stand-in for the lifted code, so the APK installs and its launcher opens without Risen.
+2. **Lift the game.** Not done yet: the analysis, the lift driver and the generated C come next. Until then the
+   build has no game in it.
 
-- Java package and application id: `com.risenrecomp.port`. It cannot change after the first public release.
-- Native library `librisen.so` (`build.json` `library`, `PortConfig.LIBRARY`); APK `risen.apk`.
-- Log tag `RIsen`, log `risen.log`, crash file `risen-crash.txt`; storage `/sdcard/Risen`.
+The native libraries the APK bundles are built from upstream sources; the repository holds no prebuilt binaries.
+`ext/android-port-build/tools/build_android.py` (run by `build_apk.py`) first runs
+`ext/android-port-native-libs/tools/fetch_sources.py`, which downloads the pinned sources into
+`ext/android-port-native-libs/build/src/`, then builds OpenAL Soft, DXVK, Mesa's Turnip driver and vkd3d-shader.
+
+`build_apk.py` signs with a local debug key (`build/android/debug.keystore`) unless a release key is configured
+(see below). An APK installs as an update only over one signed with the same key.
+
+## Identity
+
+These names are set and should stay stable once a release is out:
+
+- Application id and Java package: `com.risenrecomp.port`. It cannot change after the first public release.
+- Native library `librisen.so`; APK `risen.apk`.
+- Log tag `RIsen`; the host writes `risen.log` (and `risen-crash.txt`) into the app's userdata folder.
 - `PortCrypto`'s key alias and magic values become part of what the game stores: never change them after the first
   release.
 
-## Building
+## Releases and updates
 
-1. **Set up this machine:** Windows x64, Python 3.11+ (`pip install pefile capstone unicorn pyelftools`), the
-   Android SDK (build-tools 36.0.0, platform android-37.0, NDK 27.2.12479018, CMake), a JDK 17+, Git for Windows and
-   the Vulkan SDK's `glslangValidator`. Copy `local.example.json` to `local.json` for anything not found on its own.
-2. **Check the toolchain:** `python tools/check_toolchain.py`. The first run fetches and builds the native
-   libraries (about half an hour); the APK it makes installs, and its launcher opens.
-3. **Analyse and lift the game.** Find function starts in the executable and its DLLs with the lifter's analysis
-   tools (`ext/x86-recomp-lifter/README.md`), list the modules in `config/modules.json` (name, file, sha256,
-   base, exe), and lift them into `generated/` with a driver of your own around `lift_game.collect_functions` and
-   `emit_functions` (the Arkham City port's `tools/lift_arkham.py` is one). Then
-   `python ext/android-port-build/tools/make_pe_tables.py`.
-4. **Fill in the game layer** (`ext/android-win32-d3d9-host/README.md`): registry values, DLL aliases, files to
-   hide, text replacements, the frame and state hooks, wraps of game functions.
-5. **Build and run:**
+The launcher checks this repository's GitHub releases for a newer version (at most every 6 hours, and on
+**Check for updates**). It reads `update.json` from the latest release, shows the new version with its notes, and
+opens the APK's link in the browser; the player installs it from there.
+
+To publish a release:
+
+1. **Tag the version**: `git tag v0.1.0-dev` (MAJOR.MINOR[.PATCH], optionally `-dev`, `-alpha`, `-beta` or `-rc`
+   with a digit). `build_apk.py` takes the version from a `v*` tag on the checked-out commit (or `--version`), and
+   derives the versionCode from it, so every later version installs over an earlier one.
+2. **Build with the release key**. Updates install only over an APK signed with the same key, so every release must
+   use the same keystore; keep it, and its password, outside the repository:
 
    ```powershell
-   python ext/android-port-build/tools/build_apk.py
-   adb install -r --no-incremental build/apk/risen.apk
+   $env:PORT_KEYSTORE = "keys\risen-release.jks"                     # or "keystore" in local.json
+   $env:PORT_KEY_ALIAS = "release"                                   # or "key_alias" in local.json
+   $env:PORT_KEYSTORE_PASSWORD_FILE = "keys\risen-release.password"  # or "keystore_password_file";
+   python ext/android-port-build/tools/build_apk.py                  # or PORT_KEYSTORE_PASSWORD
    ```
 
-   The host logs to `userdata/<PORT_LOG_FILE>` in the app's external files and to logcat under `PORT_LOG_TAG`.
-6. **Release:** tag `vMAJOR.MINOR[.PATCH][-dev|-alpha|-beta|-rc]`, build with the release key (`PORT_KEYSTORE`,
-   see `ext/android-port-build/README.md`), publish a GitHub release with the APK, and set `app.github` in
-   `port.json` for the launcher's update checks (`ext/android-port-launcher/docs/UPDATES.md`).
+   `keys/` is gitignored; back the keystore and its password up elsewhere too. A new keystore:
+   `keytool -genkeypair -keystore risen-release.jks -alias release -keyalg RSA -keysize 4096 -validity 10000`.
+   Losing it means no further updates for existing installs.
+3. **Publish a GitHub release** for the tag with the APK attached, not marked as a pre-release (pre-releases are
+   not offered to players). The workflow `.github/workflows/update-manifest.yml` then builds `update.json` from the
+   APKs of all releases and attaches it to the latest one. It needs **Settings → Actions → General → Workflow
+   permissions: Read and write**; the first time, run it by hand (**Actions → Update manifest → Run workflow**).
 
-## Updating the shared repositories
+## Install and supply the game
+
+1. Install the APK (Android 11+, arm64-v8a): `adb install -r --no-incremental build/apk/risen.apk`.
+   (Incremental installs leave copies of earlier versions behind on some devices until a reboot.)
+2. Copy the game's installation folder to the device, for example to `/sdcard/Risen/game`. In the launcher choose
+   **Folder…** or **ZIP archive…** on the **Game** page.
+3. **Play**. The game's settings, saves and logs are in `Android/data/com.risenrecomp.port/files/userdata`
+   (`risen.log`; an empty `verbose` file there turns on the host's verbose log).
+
+## Checks
 
 ```powershell
-git subtree pull --prefix ext/android-win32-d3d9-host https://github.com/Plastiquewind/android-win32-d3d9-host.git main --squash
-git subtree pull --prefix ext/android-port-native-libs https://github.com/Plastiquewind/android-port-native-libs.git main --squash
-git subtree pull --prefix ext/x86-recomp-lifter https://github.com/Plastiquewind/x86-recomp-lifter.git main --squash
-git subtree pull --prefix ext/android-port-launcher https://github.com/Plastiquewind/android-port-launcher.git main --squash
-git subtree pull --prefix ext/android-port-app https://github.com/Plastiquewind/android-port-app.git main --squash
-git subtree pull --prefix ext/android-port-build https://github.com/Plastiquewind/android-port-build.git main --squash
+python ext/android-port-launcher/tools/launcher.py check --spec android/port.json   # the launcher's description of the port
+python ext/android-port-launcher/tools/icons.py check android/app/res                 # the app icons
+python ext/android-win32-d3d9-host/tools/check_host_generic.py --word risen           # the host names no game
+```
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `android/game/` | The game layer: `port_game.h` (paths, executable, log names, Java package, Steam app id), `build.json` (library and APK names, wraps, optimisation lists) |
+| `android/app/` | The manifest, the icons, the activity (`GameActivity`), `PortConfig` and `PortCrypto` (Win32 protected data) |
+| `android/port.json` | The launcher's description of the port: its pages, renderers, options and the game files it looks for |
+| `config/modules.json` | The modules to lift (empty until the game is analysed) |
+| `tools/check_toolchain.py` | Builds the APK with no game lifted yet |
+| `ext/` | The six shared repositories as git subtrees: host, native libraries, lifter, launcher, app, build tools |
+| `.github/` | Workflows for `update.json`, issue forms, and the issue language and duplicate checks |
+
+The shared repositories and their upstream links are described in the [android-port-devkit](https://github.com/Plastiquewind/android-port-devkit)
+(architecture, pitfalls and a Claude Code plugin with skills for the whole workflow). Update them with
+
+```powershell
+git subtree pull --prefix ext/<name> https://github.com/Plastiquewind/<name>.git main --squash
 ```
 
 ## License
 
 GPL-3.0-or-later (`LICENSE`). The shared repositories and the components they build keep their own licenses and
-notices; list them in the port's `THIRD_PARTY_NOTICES.md`, which the launcher shows. The original game's files
-belong to their owners and are never part of the repository or the APK.
+notices, listed in `THIRD_PARTY_NOTICES.md`, which the launcher shows. The original game's files belong to their
+owners and are never part of the repository or the APK.
