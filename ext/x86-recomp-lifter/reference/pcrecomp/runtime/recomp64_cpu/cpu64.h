@@ -54,6 +54,8 @@ extern uint8_t *recomp_gs_base;
 
 /* The global dispatcher: runs the lifted body at a guest address. Provided by the generated dispatch table. */
 void dispatch(CPU *c, uint64_t target);
+/* The same, for an indirect jump (no return address was pushed). */
+void dispatch_jmp(CPU *c, uint64_t target);
 /* An instruction the lifter could not translate. Never returns. */
 void recomp_todo(uint64_t address, const char *what);
 #define RECOMP_TODO(address, what) recomp_todo((address), (what))
@@ -235,6 +237,33 @@ static inline uint64_t op_sar(CPU *c, uint64_t v, uint64_t cnt, int sz)
     if (n == 1) c->of = 0;
     flags_szp(c, r, sz);
     return r;
+}
+
+/* RCL and RCR: rotate through CF. The count is masked as for the other shifts, then taken modulo width + 1. */
+static inline uint64_t op_rcl(CPU *c, uint64_t v, uint64_t cnt, int sz)
+{
+    uint64_t m = size_mask(sz), x = v & m;
+    unsigned n0 = count_mask(cnt, sz), bits = 8 * sz, n = n0 % (bits + 1);
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t top = (x >> (bits - 1)) & 1;
+        x = ((x << 1) | (c->cf ? 1u : 0u)) & m;
+        c->cf = (uint8_t)top;
+    }
+    if (n0 == 1) c->of = ((x & sign_bit(sz)) != 0) ^ c->cf;
+    return x;
+}
+
+static inline uint64_t op_rcr(CPU *c, uint64_t v, uint64_t cnt, int sz)
+{
+    uint64_t m = size_mask(sz), x = v & m;
+    unsigned n0 = count_mask(cnt, sz), bits = 8 * sz, n = n0 % (bits + 1);
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t low = x & 1;
+        x = (x >> 1) | ((c->cf ? (uint64_t)1 : 0u) << (bits - 1));
+        c->cf = (uint8_t)low;
+    }
+    if (n0 == 1) c->of = (((x >> (bits - 1)) ^ (x >> (bits - 2))) & 1) != 0;
+    return x;
 }
 
 static inline uint64_t op_rol(CPU *c, uint64_t v, uint64_t cnt, int sz)
@@ -475,6 +504,13 @@ static inline void sse_compare_ds(CPU *c, double a, double b)
 
 /* CPUID and XGETBV answer for the same feature set: x87 and SSE state enabled, no AVX state. */
 #define RECOMP_XCR0 0x3ull
+
+/* C++ EH frame tracking for a function with handlers. The 64-bit EH runtime is not modelled yet: the host has to
+ * provide these, so a function with handlers cannot be linked until it does. */
+void recomp_eh_enter(uint64_t func);
+void recomp_eh_leave(void);
+#define ES3_EH_ENTER(f) recomp_eh_enter(f)
+#define ES3_EH_LEAVE() recomp_eh_leave()
 
 /* CPUID with a fixed answer: the leaves the game reads, not the host CPU. Leaf 1 reports SSE, SSE2 and SSE3. */
 void do_cpuid(CPU *c);

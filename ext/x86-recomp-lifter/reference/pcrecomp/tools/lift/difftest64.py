@@ -117,7 +117,7 @@ UNDEFINED_FLAGS = {
 
 # OF after a shift or rotate is defined only for a count of 1; the count in CL or an immediate other than 1 leaves it
 # undefined. The operand text tells the two apart (capstone prints the D1 form as "..., 1").
-COUNT_SHIFTS = {'shl', 'sal', 'shr', 'sar', 'rol', 'ror'}
+COUNT_SHIFTS = {'shl', 'sal', 'shr', 'sar', 'rol', 'ror', 'rcl', 'rcr'}
 
 
 def undefined_flags(mn, ops):

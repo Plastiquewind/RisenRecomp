@@ -1276,6 +1276,16 @@ class Lifter:
         # Four mnemonics, three widths, and the names do not say which is which.
         if m in ('lfence', 'mfence', 'sfence'):
             return ['recomp_fence();']
+        if m in ('ldmxcsr', 'vldmxcsr'):
+            return ['c->mxcsr = rd32(%s);' % self.addr_expr(insn, ops[0])]
+        if m in ('stmxcsr', 'vstmxcsr'):
+            return ['wr32(%s, c->mxcsr);' % self.addr_expr(insn, ops[0])]
+        if m in ('rcl', 'rcr'):
+            d = ops[0]
+            cnt = self.src(insn, ops[1]) if len(ops) > 1 else '1'
+            fn = 'op_rcl' if m == 'rcl' else 'op_rcr'
+            return [self.dst_write(insn, d, '%s(c, %s, %s, %d)'
+                                   % (fn, self._read_dst(insn, d), cnt, d.size))]
         if m == 'xgetbv':
             return ['SET32(c->rax, (uint32_t)RECOMP_XCR0); SET32(c->rdx, (uint32_t)(RECOMP_XCR0 >> 32));']
         if m == 'bswap':
