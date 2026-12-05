@@ -7,9 +7,9 @@
     "optnone_lines / optnone_default: bodies longer than this many lines compile without optimisation.",
     "x87_slot_modules: lifted modules whose x87 stack goes into C locals (leave empty until proven)."
   ],
-  "library": "game",
-  "apk": "game.apk",
-  "edition": "game",
+  "library": "risen",
+  "apk": "risen.apk",
+  "edition": "risen",
   "optnone_lines": {},
   "optnone_default": 12000,
   "x87_slot_modules": [],

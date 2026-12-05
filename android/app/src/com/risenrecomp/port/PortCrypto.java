@@ -1,4 +1,4 @@
-package com.example.port;
+package com.risenrecomp.port;
 
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -27,11 +27,11 @@ import javax.crypto.spec.GCMParameterSpec;
 public final class PortCrypto {
     private static final int MAX_BLOB = 1 << 20;
     private static final int MAX_DESCRIPTION = 8192;
-    private static final String ALIAS = "com.example.port.dpapi.v1";   /* <package>.dpapi.v1: never change once released */
+    private static final String ALIAS = "com.risenrecomp.port.dpapi.v1";   /* <package>.dpapi.v1: never change once released */
     private static final byte[] MAGIC = {'P','R','T','D','P',1,0,0};
     private static final byte[] ID_MAGIC = {'P','R','T','I','D',0,0,1};
     private static final byte[] MIGRATION = {'P','R','T','M','I','G','0','1'};
-    private static final byte[] DOMAIN = "com.example.port.CryptProtectData.v1\0".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] DOMAIN = "com.risenrecomp.port.CryptProtectData.v1\0".getBytes(StandardCharsets.US_ASCII);
     private static byte[] adapterMac;
     private static String identityRoot;
     private static SecretKey cachedKey;

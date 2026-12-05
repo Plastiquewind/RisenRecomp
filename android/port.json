@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "app": {
-    "label": "My Game",
-    "title": "My Game",
-    "logTag": "MyGame",
-    "storage": "MyGame",
+    "label": "Risen",
+    "title": "Risen",
+    "logTag": "RIsen",
+    "storage": "Risen",
     "github": "",
     "languages": [
       "en"
@@ -43,8 +43,8 @@
   "distributions": [
     {
       "id": "game",
-      "title": "My Game",
-      "activity": "com.example.port.GameActivity",
+      "title": "Risen",
+      "activity": "com.risenrecomp.port.GameActivity",
       "renderers": [
         "dxvk-turnip",
         "dxvk",
@@ -56,9 +56,9 @@
           "title": "Game data",
           "folder": "{storage}/game",
           "fixed": false,
-          "marker": "TODO/MyGame.exe",
+          "marker": "System/Risen.exe",
           "required": [
-            "TODO/MyGame.exe"
+            "System/Risen.exe"
           ],
           "mount": true
         }
@@ -149,6 +149,6 @@
     }
   ],
   "hints": {
-    "gameFiles": "TODO: which folder of the installed PC game to choose."
+    "gameFiles": "Choose the folder of the installed PC game that contains System\\Risen.exe."
   }
 }
