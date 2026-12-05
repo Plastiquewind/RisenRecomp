@@ -7,6 +7,10 @@ research/
 # This machine and the release key.
 local.json
 keys/
+# Working notes for this machine: never published.
+/NOTES.md
+/STATE.md
+/AGENTS.md
 # Tool caches.
 __pycache__/
 *.py[cod]
