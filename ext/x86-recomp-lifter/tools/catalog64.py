@@ -223,6 +223,18 @@ def probes_as_code(reader, va, lo, hi):
 
 
 
+def head_boundaries(reader, va, hi):
+    """Instruction start addresses of the straight-line run at `va` up to its first terminator, and where it ends."""
+    marks = set()
+    end = va
+    for ins in disasm_at(reader, va, hi):
+        marks.add(ins.address)
+        end = ins.address + ins.size
+        if ins.mnemonic in RETS or ins.mnemonic in UNCOND_JUMPS or ins.mnemonic == 'int3':
+            break
+    return marks, end
+
+
 def build(path, max_size=0x10000):
     raw = open(path, 'rb').read()
     pe = pefile.PE(data=raw)
@@ -265,6 +277,7 @@ def build(path, max_size=0x10000):
 
     accepted_starts = sorted(accepted)
     rejected = 0
+    heads = {}        # discovered start -> (instruction starts, end of its first run)
     for s in sorted(seeds):
         if s in accepted or inside_pdata(s):
             continue
@@ -273,9 +286,18 @@ def build(path, max_size=0x10000):
         i = bisect.bisect_right(accepted_starts, s) - 1
         if i >= 0 and accepted_starts[i] + accepted[accepted_starts[i]] > s:
             continue
+        # A raw E8/E9 byte can sit inside another instruction. A seed that falls inside the first run of the
+        # previous discovered start but not on one of its instruction boundaries is such a false positive.
+        j = bisect.bisect_left(accepted_starts, s) - 1
+        if j >= 0 and accepted_starts[j] in heads:
+            marks, hend = heads[accepted_starts[j]]
+            if s < hend and s not in marks:
+                rejected += 1
+                continue
         if not probes_as_code(reader, s, lo, hi):
             rejected += 1
             continue
+        heads[s] = head_boundaries(reader, s, hi)
         accepted[s] = 0        # extent filled in below
         bisect.insort(accepted_starts, s)
 
