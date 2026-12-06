@@ -4,7 +4,9 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.os.Handler;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.Surface;
@@ -137,12 +139,82 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     /** Keyboard keys go to the game as Windows virtual-key codes; extend the map (and add gamepad handling through
      *  nativeGamepad) as the game needs. */
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (started && isGamepad(event.getSource()) && padButton(event.getKeyCode(), event.getAction() == KeyEvent.ACTION_DOWN)) {
+            sendPad();
+            return true;
+        }
         int vk = virtualKey(event.getKeyCode());
         if (vk != 0 && started) {
             nativeKey(vk, event.getAction() == KeyEvent.ACTION_DOWN);
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    /* A physical gamepad is the game's XInput pad: wButtons bits, triggers 0-255, sticks -32768..32767 with up
+       positive (android-win32-d3d9-host, nativeGamepad). */
+    private int padButtons, padLeftTrigger, padRightTrigger, padLx, padLy, padRx, padRy;
+    private boolean padSeen;
+
+    private static boolean isGamepad(int source) {
+        return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+    }
+
+    private boolean padButton(int keyCode, boolean down) {
+        int bit;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP: bit = 0x0001; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: bit = 0x0002; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: bit = 0x0004; break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: bit = 0x0008; break;
+            case KeyEvent.KEYCODE_BUTTON_START: bit = 0x0010; break;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: bit = 0x0020; break;
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: bit = 0x0040; break;
+            case KeyEvent.KEYCODE_BUTTON_THUMBR: bit = 0x0080; break;
+            case KeyEvent.KEYCODE_BUTTON_L1: bit = 0x0100; break;
+            case KeyEvent.KEYCODE_BUTTON_R1: bit = 0x0200; break;
+            case KeyEvent.KEYCODE_BUTTON_A: bit = 0x1000; break;
+            case KeyEvent.KEYCODE_BUTTON_B: bit = 0x2000; break;
+            case KeyEvent.KEYCODE_BUTTON_X: bit = 0x4000; break;
+            case KeyEvent.KEYCODE_BUTTON_Y: bit = 0x8000; break;
+            case KeyEvent.KEYCODE_BUTTON_L2: padLeftTrigger = down ? 255 : 0; padSeen = true; return true;
+            case KeyEvent.KEYCODE_BUTTON_R2: padRightTrigger = down ? 255 : 0; padSeen = true; return true;
+            default: return false;
+        }
+        padButtons = down ? padButtons | bit : padButtons & ~bit;
+        padSeen = true;
+        return true;
+    }
+
+    private static int axis(MotionEvent event, int axis, boolean invert) {
+        float value = event.getAxisValue(axis);
+        return Math.round((invert ? -value : value) * 32767f);
+    }
+
+    private static int trigger(MotionEvent event, int axis) {
+        return Math.round(Math.max(0f, Math.min(1f, event.getAxisValue(axis))) * 255f);
+    }
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (started && event.getAction() == MotionEvent.ACTION_MOVE && isGamepad(event.getSource())) {
+            padLx = axis(event, MotionEvent.AXIS_X, false);
+            padLy = axis(event, MotionEvent.AXIS_Y, true);
+            padRx = axis(event, MotionEvent.AXIS_Z, false);
+            padRy = axis(event, MotionEvent.AXIS_RZ, true);
+            padLeftTrigger = Math.max(trigger(event, MotionEvent.AXIS_LTRIGGER), trigger(event, MotionEvent.AXIS_BRAKE));
+            padRightTrigger = Math.max(trigger(event, MotionEvent.AXIS_RTRIGGER), trigger(event, MotionEvent.AXIS_GAS));
+            float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X), hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            padButtons = (padButtons & ~0x000F) | (hatY < -0.5f ? 1 : 0) | (hatY > 0.5f ? 2 : 0) | (hatX < -0.5f ? 4 : 0) | (hatX > 0.5f ? 8 : 0);
+            padSeen = true;
+            sendPad();
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    private void sendPad() {
+        nativeGamepad(padSeen, padButtons, padLeftTrigger, padRightTrigger, padLx, padLy, padRx, padRy);
     }
 
     private static int virtualKey(int keyCode) {
