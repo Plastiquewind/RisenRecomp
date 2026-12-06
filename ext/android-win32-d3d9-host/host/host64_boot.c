@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef HOST64_BEFORE_EXIT
+#define HOST64_BEFORE_EXIT() ((void)0)     /* the includer may give pending output time to leave (a log forwarder thread) */
+#endif
 #ifndef HOST64_LOG
 #define HOST64_LOG(...) (fprintf(stderr, __VA_ARGS__), fflush(stderr))
 #endif
@@ -55,10 +58,12 @@ static void boot_on_trace(const char *dll, const char *name) {
 }
 static void boot_on_fatal(const char *msg) {
     HOST64_LOG("[stop] %s\n[stop] after %llu imports\n", msg, n_imports);
+    HOST64_BEFORE_EXIT();
     exit(2);
 }
 static void boot_on_exit_process(uint32_t code) {
     HOST64_LOG("[exit] ExitProcess(%u) after %llu imports\n", code, n_imports);
+    HOST64_BEFORE_EXIT();
     exit((int)code);
 }
 

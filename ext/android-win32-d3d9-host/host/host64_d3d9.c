@@ -106,10 +106,21 @@ uint64_t void_dxvk64_guest_alloc(uint64_t bytes) { return void_heap64_alloc(byte
 void void_dxvk64_guest_free(uint64_t va) { if (va) void_heap64_free(va); }
 void void_dxvk64_host_log(const char *text) { fprintf(stderr, "[d3d9] %s\n", text); }
 
+/* The method being served and its arguments: what a failed argument unwrap reports. */
+static struct { unsigned kind, slot; uint64_t args[4]; } g_current;
+
 void *void_dxvk64_unwrap_guest(uint64_t guest) {
     if (!guest) return NULL;
     d3d_obj *o = find_obj(guest);
-    if (!o) void_host64_fatal("Direct3D 9 call with an object that is not one");
+    if (!o) {
+        const uint64_t *w = (const uint64_t *)void_guest64_mapped(guest, 16);
+        fprintf(stderr, "[d3d9] %s slot %u: argument 0x%llx is not an object (memory %s, words %llx %llx); args %llx %llx %llx %llx\n",
+                dxvk64_interfaces[g_current.kind].name, g_current.slot, (unsigned long long)guest, w ? "mapped" : "unmapped",
+                w ? (unsigned long long)w[0] : 0ull, w ? (unsigned long long)w[1] : 0ull,
+                (unsigned long long)g_current.args[0], (unsigned long long)g_current.args[1],
+                (unsigned long long)g_current.args[2], (unsigned long long)g_current.args[3]);
+        void_host64_fatal("Direct3D 9 call with an object that is not one");
+    }
     return o->native;
 }
 
@@ -175,6 +186,7 @@ static void com_thunk(CPU *c) {
         a[i] = w ? *w : 0;
     }
     if (kind == KIND_DEVICE && slot == SLOT_SETNPATCH) a[0] = c->xmm[1].u64[0] & 0xFFFFFFFFull;
+    g_current.kind = kind; g_current.slot = slot; memcpy(g_current.args, a, sizeof g_current.args);
     uint64_t r = void_dxvk64_native_call(kind, o->native, slot, a);
     if (kind == KIND_DEVICE && slot == SLOT_GETNPATCH) { c->xmm[0].u64[0] = r & 0xFFFFFFFFull; c->xmm[0].u64[1] = 0; }
     else c->rax = (uint32_t)r;

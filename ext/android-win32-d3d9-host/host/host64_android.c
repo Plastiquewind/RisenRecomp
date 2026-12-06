@@ -38,6 +38,7 @@ static void host64_log(const char *format, ...) {
     if (g_log_file) { fputs(line, g_log_file); fflush(g_log_file); }
 }
 #define HOST64_LOG(...) host64_log(__VA_ARGS__)
+#define HOST64_BEFORE_EXIT() usleep(300000)       /* the stderr forwarder is a thread */
 
 #include "host64_mem.c"
 #include "host64_pe.c"
@@ -166,8 +167,33 @@ static int part_folder(char *out, size_t size, const char *name, const char *fal
     return 0;
 }
 
+/* The host's own messages (fprintf(stderr, ...), the guest's debug output) go to the log: Android discards stderr. */
+static void *forward_stderr(void *fd_ptr) {
+    int fd = (int)(intptr_t)fd_ptr;
+    char line[1024];
+    size_t n = 0;
+    char c;
+    while (read(fd, &c, 1) == 1) {
+        if (c == '\n' || n == sizeof line - 2) {
+            line[n] = 0;
+            if (n) host64_log("%s", line);
+            n = 0;
+        } else if (c != '\r') line[n++] = c;
+    }
+    return NULL;
+}
+
+static void redirect_stderr(void) {
+    int fds[2];
+    if (pipe(fds) || dup2(fds[1], 2) < 0) return;
+    close(fds[1]);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, forward_stderr, (void *)(intptr_t)fds[0]) == 0) pthread_detach(thread);
+}
+
 static void *run_game(void *unused) {
     (void)unused;
+    redirect_stderr();
     char command_line[512];
     snprintf(command_line, sizeof command_line, "\"" PORT_GAME_EXE_PATH "\" " PORT_GAME_ARGS "%s", getenv("VOID_EXTRA_ARGS") ? getenv("VOID_EXTRA_ARGS") : "");
     host64_boot_t b = {
@@ -201,6 +227,11 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     (*env)->ReleaseStringUTFChars(env, data, user);
     if (size < 0 || size >= (int)sizeof data_dir) return -1;
     setenv("DXVK_LOG_PATH", data_dir, 1);
+    if (turnip) {
+        char debug_file[1200];
+        snprintf(debug_file, sizeof debug_file, "%s/tu-debug.txt", data_dir);
+        setenv("TU_DEBUG_FILE", debug_file, 1);
+    }
     setenv("DXVK_STATE_CACHE_PATH", data_dir, 1);
     char log_path[1200];
     snprintf(log_path, sizeof log_path, "%s/%s", data_dir, PORT_LOG_FILE);
