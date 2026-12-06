@@ -15,6 +15,7 @@
 #include "../host/host64_kernel32.c"
 #include "../host/host64_modules.c"
 #include "../host/host64_cpuid.c"
+#include "../host/host64_io.c"
 #include <stdio.h>
 
 static unsigned long long n_imports;
@@ -53,6 +54,7 @@ int main(int argc, char **argv) {
 
     void_kernel32_64_register();
     void_modules64_register();
+    void_io64_register();
     void_hle64_set_resolver(void_modules64_resolve);
 
     void_pe64_t pe; const char *err = NULL;

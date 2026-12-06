@@ -148,6 +148,9 @@ uint64_t void_heap64_realloc(uint64_t va, uint64_t size, int zero);
 /* Register the shims of this file with the dispatcher. Call before void_hle64_bind. */
 void void_kernel32_64_register(void);
 
+/* Standard handles, console, environment and code-page conversion calls (host64_io.c). */
+void void_io64_register(void);
+
 /* The command line GetCommandLineA/W return, and what ExitProcess / TerminateProcess do (default: exit). */
 void void_process64_set_command_line(const char *line);
 void void_process64_set_exit(void (*fn)(uint32_t code));

@@ -176,6 +176,37 @@ static void k_FlsSetValue(CPU *c) {
     c->rax = 1;
 }
 
+/* ---- condition variables and slim reader/writer locks (one guest thread at a time, so nothing ever waits) ----
+ * SRWLOCK is one pointer-sized word: bit 0 = held exclusively, the rest = shared holders * 2. A lock request that
+ * could only succeed by waiting stops the host with a message instead of hanging. */
+static uint64_t *word(uint64_t va) { return (uint64_t *)gp(va, 8); }
+static void k_InitializeSRWLock(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
+static void k_AcquireSRWLockExclusive(CPU *c) {
+    uint64_t *w = word(A0(c));
+    if (!w) return;
+    if (*w) void_host64_fatal("AcquireSRWLockExclusive would block (threads are not implemented yet)");
+    *w = 1;
+}
+static void k_AcquireSRWLockShared(CPU *c) {
+    uint64_t *w = word(A0(c));
+    if (!w) return;
+    if (*w & 1) void_host64_fatal("AcquireSRWLockShared would block (threads are not implemented yet)");
+    *w += 2;
+}
+static void k_ReleaseSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
+static void k_ReleaseSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w && *w >= 2) *w -= 2; }
+static void k_TryAcquireSRWLockExclusive(CPU *c) {
+    uint64_t *w = word(A0(c));
+    c->rax = (w && !*w) ? (*w = 1, 1) : 0;
+}
+static void k_TryAcquireSRWLockShared(CPU *c) {
+    uint64_t *w = word(A0(c));
+    c->rax = (w && !(*w & 1)) ? (*w += 2, 1) : 0;
+}
+static void k_InitializeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
+static void k_WakeConditionVariable(CPU *c) { (void)c; }          /* nobody can be waiting */
+static void k_SleepConditionVariable(CPU *c) { (void)c; void_host64_fatal("SleepConditionVariable would block (threads are not implemented yet)"); }
+
 /* ---- time ---- */
 static uint64_t qpc(void) {
 #ifdef _WIN32
@@ -285,6 +316,13 @@ static const struct { const char *name; void_shim64_fn fn; } k32[] = {
     {"LeaveCriticalSection", k_LeaveCriticalSection}, {"TryEnterCriticalSection", k_TryEnterCriticalSection},
     {"DeleteCriticalSection", k_DeleteCriticalSection},
     {"FlsAlloc", k_FlsAlloc}, {"FlsFree", k_FlsFree}, {"FlsGetValue", k_FlsGetValue}, {"FlsSetValue", k_FlsSetValue},
+    {"InitializeSRWLock", k_InitializeSRWLock}, {"AcquireSRWLockExclusive", k_AcquireSRWLockExclusive},
+    {"AcquireSRWLockShared", k_AcquireSRWLockShared}, {"ReleaseSRWLockExclusive", k_ReleaseSRWLockExclusive},
+    {"ReleaseSRWLockShared", k_ReleaseSRWLockShared}, {"TryAcquireSRWLockExclusive", k_TryAcquireSRWLockExclusive},
+    {"TryAcquireSRWLockShared", k_TryAcquireSRWLockShared},
+    {"InitializeConditionVariable", k_InitializeConditionVariable}, {"WakeConditionVariable", k_WakeConditionVariable},
+    {"WakeAllConditionVariable", k_WakeConditionVariable}, {"SleepConditionVariableCS", k_SleepConditionVariable},
+    {"SleepConditionVariableSRW", k_SleepConditionVariable},
     {"GetProcessHeap", k_GetProcessHeap}, {"HeapCreate", k_HeapCreate}, {"HeapDestroy", k_HeapDestroy},
     {"HeapAlloc", k_HeapAlloc}, {"HeapFree", k_HeapFree}, {"HeapSize", k_HeapSize}, {"HeapReAlloc", k_HeapReAlloc},
     {"QueryPerformanceCounter", k_QueryPerformanceCounter}, {"QueryPerformanceFrequency", k_QueryPerformanceFrequency},
