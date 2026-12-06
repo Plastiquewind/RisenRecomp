@@ -7,12 +7,14 @@
  *
  *   host64_runner <folder of rebased images> ["command line"]     env HOST64_TRACE=1 prints every import called */
 #define RECOMP_TLS _Thread_local
+#include <windows.h>
 #include "../host/host64.h"
 #include "../host/host64_mem.c"
 #include "../host/host64_pe.c"
 #include "../host/host64_dispatch.c"
 #include "../host/host64_teb.c"
 #include "../host/host64_heap.c"
+#include "../host/host64_sched.c"
 #include "../host/host64_kernel32.c"
 #include "../host/host64_modules.c"
 #include "../host/host64_cpuid.c"
@@ -26,7 +28,6 @@
 #include "../host/host64_d3dx.c"
 #include "d3d9_null64.c"
 #include <stdio.h>
-#include <windows.h>
 
 #define MODULE64(id, file, base, hle, nimports, exe) \
     extern const void_entry64_t id##_dispatch_table[]; extern const uint32_t id##_dispatch_count; \
@@ -49,6 +50,16 @@ static int strcmp_ci(const char *x, const char *y) {
         if (p != q) return p - q;
     }
     return *x - *y;
+}
+
+static const void_pe64_t *g_pes;
+/* Windows calls DllMain(DLL_THREAD_ATTACH / DLL_THREAD_DETACH) of every loaded DLL on the thread that starts or ends. */
+static void on_thread(void_thread64_t *t, int attach) {
+    for (size_t i = 0; i < NMODS; i++) {
+        if (mods[i].exe || !g_pes[i].entry) continue;
+        uint64_t args[3] = { g_pes[i].base, attach ? 2u : 3u, 0 };
+        void_call_guest64(t->cpu, g_pes[i].entry, args, 3, 0);
+    }
 }
 
 static unsigned long long n_imports;
@@ -111,6 +122,7 @@ int main(int argc, char **argv) {
     if (void_guest64_reserve(arena + (2ull << 30))) { fprintf(stderr, "cannot reserve the guest window\n"); return 1; }
     void_vm64_set_arena(arena, arena + (1ull << 30));
 
+    void_sched64_register();
     void_kernel32_64_register();
     void_modules64_register();
     void_io64_register();
@@ -130,6 +142,8 @@ int main(int argc, char **argv) {
     }
 
     void_pe64_t pe[NMODS];
+    g_pes = pe;
+    void_sched64_thread_hook = on_thread;
     uint64_t exe_entry = 0;
     for (size_t i = 0; i < NMODS; i++) {                       /* map everything first: exports must exist to bind */
         char path[512];

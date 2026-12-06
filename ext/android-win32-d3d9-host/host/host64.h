@@ -205,6 +205,28 @@ uint64_t void_modules64_resolve(const char *dll, const char *name);
 uint64_t void_hle64_dynamic(const char *dll, const char *name);
 /* Direct3D 9 (host64_d3d9.c): Direct3DCreate9 and the guest's COM objects over the native bridge. */
 void void_d3d9_64_register(void);
+/* ---- guest threads (host64_sched.c) ----
+ * One guest thread runs at a time. Blocking is "wait until ready(arg) is true" (tested with the guest lock held, so
+ * it may read any guest or host64 state but must not call the scheduler); whatever could make a predicate true calls
+ * void_sched64_notify(). Timeouts are in milliseconds, UINT64_MAX waits forever. */
+struct void_hthread;
+void void_sched64_register(void);                /* CreateThread, Sleep, ...: after void_sched64_init */
+void void_sched64_init(void);                    /* the calling thread becomes the first guest thread */
+int void_sched64_wait(int (*ready)(void *), void *arg, uint64_t timeout_ms);   /* 1 ready, 0 timed out */
+void void_sched64_notify(void);
+void void_sched64_yield(void);
+void void_sched64_preempt(void);
+void void_sched64_sleep(uint32_t ms);
+extern int void_sched64_multi;                   /* more than one guest thread is alive */
+extern unsigned void_sched64_ticks;              /* guest calls since the last preemption check */
+/* Called for every new thread (attach 1) and every ending one (attach 0): the harness runs DllMain from here. */
+extern void (*void_sched64_thread_hook)(void_thread64_t *t, int attach);
+int void_hthread_exited(const struct void_hthread *h);
+uint32_t void_hthread_exit_code(const struct void_hthread *h);
+/* The handle table (host64_files.c): a handle for a thread record, and back. */
+uint64_t void_handle64_new_thread(struct void_hthread *h);
+struct void_hthread *void_handle64_thread(uint64_t handle);
+
 /* D3DX 9 (host64_d3dx.c). */
 void void_d3dx64_register(void);
 

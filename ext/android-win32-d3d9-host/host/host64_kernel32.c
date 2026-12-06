@@ -109,26 +109,42 @@ static void k_InitializeCriticalSection(CPU *c) {
     memcpy(p + 8, &m1, 4);
     c->rax = 1;
 }
-static void k_EnterCriticalSection(CPU *c) {
-    uint8_t *p = (uint8_t *)gp(A0(c), 40);
-    if (!p) return;
-    int32_t lock, rec; uint64_t owner, me = rd_gs32(TEB64_TID);
-    memcpy(&lock, p + 8, 4); memcpy(&rec, p + 12, 4); memcpy(&owner, p + 16, 8);
-    if (rec > 0 && owner != me) { char m[96]; snprintf(m, sizeof m, "critical section %llx is owned by another thread", (unsigned long long)A0(c)); void_host64_fatal(m); }
-    lock++; rec++; owner = me;
+typedef struct { uint8_t *p; uint64_t me; } cs_wait;
+static int cs_free_for(void *a) {                               /* nobody holds it, or the waiter already does */
+    cs_wait *w = (cs_wait *)a;
+    int32_t rec; uint64_t owner;
+    memcpy(&rec, w->p + 12, 4); memcpy(&owner, w->p + 16, 8);
+    return rec <= 0 || owner == w->me;
+}
+static void cs_take(uint8_t *p, uint64_t me) {
+    int32_t lock, rec; uint64_t owner = me;
+    memcpy(&lock, p + 8, 4); memcpy(&rec, p + 12, 4);
+    lock++; rec++;
     memcpy(p + 8, &lock, 4); memcpy(p + 12, &rec, 4); memcpy(p + 16, &owner, 8);
 }
-static void k_LeaveCriticalSection(CPU *c) {
-    uint8_t *p = (uint8_t *)gp(A0(c), 40);
-    if (!p) return;
+static void cs_enter(uint8_t *p) {
+    cs_wait w = { p, rd_gs32(TEB64_TID) };
+    if (!cs_free_for(&w)) void_sched64_wait(cs_free_for, &w, UINT64_MAX);
+    cs_take(p, w.me);
+}
+static int cs_leave(uint8_t *p) {                               /* returns 1 when the section became free */
     int32_t lock, rec; uint64_t owner = 0;
     memcpy(&lock, p + 8, 4); memcpy(&rec, p + 12, 4);
-    if (rec <= 0) return;
+    if (rec <= 0) return 0;
     lock--; rec--;
     memcpy(p + 8, &lock, 4); memcpy(p + 12, &rec, 4);
-    if (!rec) memcpy(p + 16, &owner, 8);
+    if (!rec) { memcpy(p + 16, &owner, 8); return 1; }
+    return 0;
 }
-static void k_TryEnterCriticalSection(CPU *c) { k_EnterCriticalSection(c); c->rax = 1; }
+static void k_EnterCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p) cs_enter(p); }
+static void k_LeaveCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p && cs_leave(p)) void_sched64_notify(); }
+static void k_TryEnterCriticalSection(CPU *c) {
+    uint8_t *p = (uint8_t *)gp(A0(c), 40);
+    cs_wait w = { p, rd_gs32(TEB64_TID) };
+    if (!p || !cs_free_for(&w)) { c->rax = 0; return; }
+    cs_take(p, w.me);
+    c->rax = 1;
+}
 static void k_DeleteCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p) memset(p, 0, 40); }
 
 #define FLS_SLOTS 128
@@ -181,21 +197,18 @@ static void k_FlsSetValue(CPU *c) {
  * SRWLOCK is one pointer-sized word: bit 0 = held exclusively, the rest = shared holders * 2. A lock request that
  * could only succeed by waiting stops the host with a message instead of hanging. */
 static uint64_t *word(uint64_t va) { return (uint64_t *)gp(va, 8); }
+typedef struct { uint64_t *w; int shared; uint64_t seen; } srw_wait;
+static int srw_free(void *a) { srw_wait *x = (srw_wait *)a; return x->shared ? !(*x->w & 1) : !*x->w; }
+static void srw_acquire(uint64_t *w, int shared) {
+    srw_wait x = { w, shared, 0 };
+    if (!srw_free(&x)) void_sched64_wait(srw_free, &x, UINT64_MAX);
+    if (shared) *w += 2; else *w = 1;
+}
 static void k_InitializeSRWLock(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
-static void k_AcquireSRWLockExclusive(CPU *c) {
-    uint64_t *w = word(A0(c));
-    if (!w) return;
-    if (*w) void_host64_fatal("AcquireSRWLockExclusive would block (threads are not implemented yet)");
-    *w = 1;
-}
-static void k_AcquireSRWLockShared(CPU *c) {
-    uint64_t *w = word(A0(c));
-    if (!w) return;
-    if (*w & 1) void_host64_fatal("AcquireSRWLockShared would block (threads are not implemented yet)");
-    *w += 2;
-}
-static void k_ReleaseSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
-static void k_ReleaseSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w && *w >= 2) *w -= 2; }
+static void k_AcquireSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) srw_acquire(w, 0); }
+static void k_AcquireSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w) srw_acquire(w, 1); }
+static void k_ReleaseSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) { *w = 0; void_sched64_notify(); } }
+static void k_ReleaseSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w && *w >= 2) { *w -= 2; void_sched64_notify(); } }
 static void k_TryAcquireSRWLockExclusive(CPU *c) {
     uint64_t *w = word(A0(c));
     c->rax = (w && !*w) ? (*w = 1, 1) : 0;
@@ -204,9 +217,32 @@ static void k_TryAcquireSRWLockShared(CPU *c) {
     uint64_t *w = word(A0(c));
     c->rax = (w && !(*w & 1)) ? (*w += 2, 1) : 0;
 }
+/* A condition variable word counts wake-ups; a sleeper waits for the count to change. Waking everyone is a legal
+ * answer to a wake-one (a sleeper may always return early), so one counter serves both calls. */
 static void k_InitializeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
-static void k_WakeConditionVariable(CPU *c) { (void)c; }          /* nobody can be waiting */
-static void k_SleepConditionVariable(CPU *c) { (void)c; void_host64_fatal("SleepConditionVariable would block (threads are not implemented yet)"); }
+static void k_WakeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); if (w) { (*w)++; void_sched64_notify(); } }
+static int cv_woken(void *a) { srw_wait *x = (srw_wait *)a; return *x->w != x->seen; }
+static void cv_sleep(CPU *c, int on_srw) {                      /* cv, lock, milliseconds, flags */
+    uint64_t *cv = word(A0(c));
+    uint32_t ms = (uint32_t)A2(c), flags = (uint32_t)A3(c);
+    if (!cv) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    srw_wait x = { cv, 0, *cv };
+    uint8_t *cs = on_srw ? NULL : (uint8_t *)gp(A1(c), 40);
+    uint64_t *srw = on_srw ? word(A1(c)) : NULL;
+    if (on_srw ? !srw : !cs) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    int shared = on_srw && (flags & 1);                         /* CONDITION_VARIABLE_LOCKMODE_SHARED */
+    int32_t saved_rec = 0;
+    if (on_srw) { if (shared) { if (*srw >= 2) *srw -= 2; } else *srw = 0; }
+    else { memcpy(&saved_rec, cs + 12, 4); for (int32_t i = 0; i < saved_rec; i++) cs_leave(cs); }
+    void_sched64_notify();
+    int woke = void_sched64_wait(cv_woken, &x, ms == 0xFFFFFFFFu ? UINT64_MAX : ms);
+    if (on_srw) srw_acquire(srw, shared);
+    else { cs_enter(cs); for (int32_t i = 1; i < saved_rec; i++) cs_take(cs, rd_gs32(TEB64_TID)); }
+    if (!woke) set_last_error(1460);                            /* ERROR_TIMEOUT */
+    c->rax = woke;
+}
+static void k_SleepConditionVariableCS(CPU *c) { cv_sleep(c, 0); }
+static void k_SleepConditionVariableSRW(CPU *c) { cv_sleep(c, 1); }
 
 /* ---- virtual memory over the arena ----
  * A reservation is committed in full (the pages cost nothing until touched); address-space reservations inside an
@@ -348,9 +384,6 @@ static void k_GetSystemInfo(CPU *c) {
     memcpy(p + 44, &level, 2); memcpy(p + 46, &rev, 2);
 }
 static uint64_t tick_ms(void) { return qpc() / (qpf() / 1000); }
-static void k_Sleep(CPU *c) {
-    (void)c;                                       /* one guest thread: nothing else could run, so time just passes */
-}
 static void k_GetTickCount(CPU *c) { c->rax = (uint32_t)tick_ms(); }
 static void k_GetTickCount64(CPU *c) { c->rax = tick_ms(); }
 static void k_OutputDebugStringA(CPU *c) {
@@ -462,10 +495,10 @@ static const struct { const char *name; void_shim64_fn fn; } k32[] = {
     {"ReleaseSRWLockShared", k_ReleaseSRWLockShared}, {"TryAcquireSRWLockExclusive", k_TryAcquireSRWLockExclusive},
     {"TryAcquireSRWLockShared", k_TryAcquireSRWLockShared},
     {"InitializeConditionVariable", k_InitializeConditionVariable}, {"WakeConditionVariable", k_WakeConditionVariable},
-    {"WakeAllConditionVariable", k_WakeConditionVariable}, {"SleepConditionVariableCS", k_SleepConditionVariable},
-    {"SleepConditionVariableSRW", k_SleepConditionVariable},
+    {"WakeAllConditionVariable", k_WakeConditionVariable}, {"SleepConditionVariableCS", k_SleepConditionVariableCS},
+    {"SleepConditionVariableSRW", k_SleepConditionVariableSRW},
     {"SetCriticalSectionSpinCount", k_SetCriticalSectionSpinCount}, {"GetSystemInfo", k_GetSystemInfo},
-    {"Sleep", k_Sleep}, {"GetTickCount", k_GetTickCount}, {"GetTickCount64", k_GetTickCount64},
+    {"GetTickCount", k_GetTickCount}, {"GetTickCount64", k_GetTickCount64},
     {"OutputDebugStringA", k_OutputDebugStringA}, {"DisableThreadLibraryCalls", k_DisableThreadLibraryCalls},
     {"InterlockedPushEntrySList", k_InterlockedPushEntrySList}, {"InterlockedPopEntrySList", k_InterlockedPopEntrySList},
     {"InterlockedFlushSList", k_InterlockedFlushSList}, {"QueryDepthSList", k_QueryDepthSList},

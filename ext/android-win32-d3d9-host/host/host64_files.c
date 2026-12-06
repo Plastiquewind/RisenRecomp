@@ -190,12 +190,15 @@ static int path_wide(uint64_t va, char *out, size_t cap) {  /* UTF-16 to UTF-8 (
 }
 
 /* ---- handle table ---- */
-enum { OBJ_NONE, OBJ_FILE, OBJ_EVENT, OBJ_MUTEX, OBJ_FIND, OBJ_MAP };
+enum { OBJ_NONE, OBJ_FILE, OBJ_EVENT, OBJ_MUTEX, OBJ_FIND, OBJ_MAP, OBJ_THREAD, OBJ_SEM };
 typedef struct {
     int type;
     FILE *f;                    /* file */
     int manual, signaled;       /* event */
-    uint32_t owner_count;       /* mutex: recursion count of the one guest thread */
+    uint32_t owner_count;       /* mutex: recursion count of its owner */
+    uint32_t owner_tid;         /* mutex: the owning thread, 0 when free */
+    int32_t sem_count, sem_max; /* semaphore */
+    struct void_hthread *thr;   /* thread */
     char **names;               /* find: matching entry names, in directory order */
     int nnames, next;
     uint64_t map_file;          /* mapping: the file handle it views (kept open by the guest) */
@@ -597,45 +600,116 @@ static void f_FindClose(CPU *c) {
     c->rax = 1;
 }
 
-/* ---- events, mutexes, waits ---- */
+/* ---- events, mutexes, semaphores, thread handles, waits ---- */
+static uint32_t cur_tid(void) { void_thread64_t *t = void_thread64_current(); return t ? t->tid : 0; }
+uint64_t void_handle64_new_thread(struct void_hthread *h) {
+    uint64_t handle = obj_new(OBJ_THREAD, NULL);
+    if (handle) obj_get(handle)->thr = h;
+    return handle;
+}
+struct void_hthread *void_handle64_thread(uint64_t handle) {
+    obj_t *o = obj_get(handle);
+    return o && o->type == OBJ_THREAD ? o->thr : NULL;
+}
 static void make_event(CPU *c, uint32_t manual, uint32_t initial) {
     uint64_t h = obj_new(OBJ_EVENT, NULL);
     if (h) { obj_t *o = obj_get(h); o->manual = manual != 0; o->signaled = initial != 0; }
     c->rax = h;
 }
 static void f_CreateEvent(CPU *c) { make_event(c, (uint32_t)A1(c), (uint32_t)A2(c)); }   /* security, manual, initial, name */
-static void f_SetEvent(CPU *c) { obj_t *o = obj_get(A0(c)); if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; } o->signaled = 1; c->rax = 1; }
+static void f_SetEvent(CPU *c) {
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    o->signaled = 1; c->rax = 1;
+    void_sched64_notify();
+}
 static void f_ResetEvent(CPU *c) { obj_t *o = obj_get(A0(c)); if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; } o->signaled = 0; c->rax = 1; }
+static void f_PulseEvent(CPU *c) {                           /* wake the waiters now, leave it unsignalled */
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    o->signaled = 1; void_sched64_notify(); void_sched64_yield(); o->signaled = 0; c->rax = 1;
+}
 static void f_CreateMutexA(CPU *c) {                         /* security, initial owner, name */
     uint64_t h = obj_new(OBJ_MUTEX, NULL);
-    if (h && (uint32_t)A1(c)) obj_get(h)->owner_count = 1;
+    if (h && (uint32_t)A1(c)) { obj_get(h)->owner_count = 1; obj_get(h)->owner_tid = cur_tid(); }
     c->rax = h;
 }
-/* The one guest thread can always take a free or its own mutex and a signalled event; an unsignalled wait that
- * would last stops the host, since nothing else could ever signal it. */
-static uint32_t wait_one(uint64_t h, uint32_t ms) {
-    obj_t *o = obj_get(h);
-    if (!o || o->type == OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); return WAIT_FAILED_; }
-    if (o->type == OBJ_MUTEX) { o->owner_count++; return WAIT_OBJECT_0; }
-    if (o->signaled) { if (!o->manual) o->signaled = 0; return WAIT_OBJECT_0; }
-    if (ms != INFINITE_ && ms == 0) return WAIT_TIMEOUT_;
-    if (ms != INFINITE_) return WAIT_TIMEOUT_;               /* a finite wait on a lone thread times out */
-    void_host64_fatal("WaitForSingleObject on an unsignalled event would block forever (threads are not implemented yet)");
-    return WAIT_FAILED_;
+static void f_ReleaseMutex(CPU *c) {
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_MUTEX || o->owner_tid != cur_tid() || !o->owner_count) { f_error(288); c->rax = 0; return; }   /* ERROR_NOT_OWNER */
+    if (!--o->owner_count) { o->owner_tid = 0; void_sched64_notify(); }
+    c->rax = 1;
 }
-static void f_WaitForSingleObject(CPU *c) { c->rax = wait_one(A0(c), (uint32_t)A1(c)); }
+static void f_CreateSemaphore(CPU *c) {                      /* security, initial, maximum, name */
+    int32_t init = (int32_t)A1(c), max = (int32_t)A2(c);
+    if (max <= 0 || init < 0 || init > max) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    uint64_t h = obj_new(OBJ_SEM, NULL);
+    if (h) { obj_get(h)->sem_count = init; obj_get(h)->sem_max = max; }
+    c->rax = h;
+}
+static void f_ReleaseSemaphore(CPU *c) {                     /* handle, count, previous out */
+    obj_t *o = obj_get(A0(c));
+    int32_t n = (int32_t)A1(c);
+    if (!o || o->type != OBJ_SEM) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    if (n <= 0 || o->sem_count > o->sem_max - n) { f_error(298); c->rax = 0; return; }   /* ERROR_TOO_MANY_POSTS */
+    int32_t *prev = (int32_t *)void_guest64_mapped(A2(c), 4);
+    if (prev) *prev = o->sem_count;
+    o->sem_count += n;
+    void_sched64_notify();
+    c->rax = 1;
+}
+
+/* A wait on up to 64 handles. ready() both tests and, once it succeeds, takes what it waited for (clears an
+ * auto-reset event, owns the mutex, takes a semaphore count), so it runs under the guest lock as one step. */
+typedef struct { uint64_t hs[64]; uint32_t n; int all; uint32_t result; uint32_t tid; } wait_t;
+static int obj_ready(obj_t *o, uint32_t tid) {
+    switch (o->type) {
+    case OBJ_EVENT: return o->signaled;
+    case OBJ_MUTEX: return !o->owner_count || o->owner_tid == tid;
+    case OBJ_SEM: return o->sem_count > 0;
+    case OBJ_THREAD: return o->thr && void_hthread_exited(o->thr);
+    default: return 0;
+    }
+}
+static void obj_take(obj_t *o, uint32_t tid) {
+    switch (o->type) {
+    case OBJ_EVENT: if (!o->manual) o->signaled = 0; break;
+    case OBJ_MUTEX: o->owner_count++; o->owner_tid = tid; break;
+    case OBJ_SEM: o->sem_count--; break;
+    default: break;
+    }
+}
+static int wait_ready(void *a) {
+    wait_t *w = (wait_t *)a;
+    if (w->all) {
+        for (uint32_t i = 0; i < w->n; i++) { obj_t *o = obj_get(w->hs[i]); if (!o || !obj_ready(o, w->tid)) return 0; }
+        for (uint32_t i = 0; i < w->n; i++) obj_take(obj_get(w->hs[i]), w->tid);
+        w->result = WAIT_OBJECT_0;
+        return 1;
+    }
+    for (uint32_t i = 0; i < w->n; i++) {
+        obj_t *o = obj_get(w->hs[i]);
+        if (o && obj_ready(o, w->tid)) { obj_take(o, w->tid); w->result = WAIT_OBJECT_0 + i; return 1; }
+    }
+    return 0;
+}
+static uint32_t wait_handles(const uint64_t *hs, uint32_t n, int all, uint32_t ms) {
+    wait_t w;
+    memset(&w, 0, sizeof w);
+    w.n = n; w.all = all; w.tid = cur_tid();
+    for (uint32_t i = 0; i < n; i++) {
+        obj_t *o = obj_get(hs[i]);
+        if (!o || o->type == OBJ_FILE || o->type == OBJ_FIND || o->type == OBJ_MAP) { f_error(ERR_INVALID_HANDLE_); return WAIT_FAILED_; }
+        w.hs[i] = hs[i];
+    }
+    return void_sched64_wait(wait_ready, &w, ms == INFINITE_ ? UINT64_MAX : ms) ? w.result : WAIT_TIMEOUT_;
+}
+static void f_WaitForSingleObject(CPU *c) { uint64_t h = A0(c); c->rax = wait_handles(&h, 1, 0, (uint32_t)A1(c)); }
 static void f_WaitForMultipleObjects(CPU *c) {               /* count, handles, wait all, ms */
-    uint32_t n = (uint32_t)A0(c), all = (uint32_t)A2(c), ms = (uint32_t)A3(c);
+    uint32_t n = (uint32_t)A0(c);
     const uint64_t *hs = n && n <= 64 ? (const uint64_t *)void_guest64_mapped(A1(c), 8ull * n) : NULL;
     if (!hs) { f_error(ERR_INVALID_PARAM); c->rax = WAIT_FAILED_; return; }
-    if (all) {
-        for (uint32_t i = 0; i < n; i++) { obj_t *o = obj_get(hs[i]); if (o && o->type == OBJ_EVENT && !o->signaled) { c->rax = wait_one(hs[i], ms); return; } }
-        for (uint32_t i = 0; i < n; i++) wait_one(hs[i], ms);
-        c->rax = WAIT_OBJECT_0;
-        return;
-    }
-    for (uint32_t i = 0; i < n; i++) { obj_t *o = obj_get(hs[i]); if (o && (o->type == OBJ_MUTEX || o->signaled)) { c->rax = wait_one(hs[i], ms) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 + i : WAIT_FAILED_; return; } }
-    c->rax = wait_one(hs[0], ms);                            /* nothing ready: timeout or stop, as for one handle */
+    c->rax = wait_handles(hs, n, (uint32_t)A2(c) != 0, (uint32_t)A3(c));
 }
 
 /* ---- time and small queries ---- */
@@ -789,7 +863,9 @@ void void_files64_register(void) {
         {"FindNextFileW", f_FindNextFileW}, {"FindClose", f_FindClose},
         {"CreateEventA", f_CreateEvent}, {"CreateEventW", f_CreateEvent}, {"SetEvent", f_SetEvent}, {"ResetEvent", f_ResetEvent},
         {"CreateMutexA", f_CreateMutexA}, {"WaitForSingleObject", f_WaitForSingleObject}, {"WaitForSingleObjectEx", f_WaitForSingleObject},
-        {"WaitForMultipleObjects", f_WaitForMultipleObjects},
+        {"WaitForMultipleObjects", f_WaitForMultipleObjects}, {"WaitForMultipleObjectsEx", f_WaitForMultipleObjects},
+        {"PulseEvent", f_PulseEvent}, {"ReleaseMutex", f_ReleaseMutex}, {"CreateSemaphoreA", f_CreateSemaphore},
+        {"CreateSemaphoreW", f_CreateSemaphore}, {"ReleaseSemaphore", f_ReleaseSemaphore},
         {"GetSystemTime", f_GetSystemTime}, {"SystemTimeToFileTime", f_SystemTimeToFileTime},
         {"FileTimeToSystemTime", f_FileTimeToSystemTime}, {"FileTimeToLocalFileTime", f_FileTimeToLocalFileTime},
         {"CompareFileTime", f_CompareFileTime}, {"GetTimeZoneInformation", f_GetTimeZoneInformation},
@@ -797,7 +873,7 @@ void void_files64_register(void) {
         {"GetComputerNameA", f_GetComputerNameA}, {"MulDiv", f_MulDiv}, {"lstrlenW", f_lstrlenW}, {"LocalFree", f_LocalFree},
         {"GetUserDefaultLangID", f_UserLang}, {"OutputDebugStringW", f_OutputDebugStringW},
         {"HeapValidate", f_One}, {"SetEnvironmentVariableW", f_One}, {"DebugBreak", f_Zero},
-        {"GetThreadPriority", f_Zero}, {"SetThreadPriority", f_One}, {"SetThreadAffinityMask", f_One},
+
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);
 }

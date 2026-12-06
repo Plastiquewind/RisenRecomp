@@ -185,6 +185,7 @@ uint64_t void_dispatch64_import_target(void) { return g_cur_import; }
 
 void dispatch(CPU *c, uint64_t target) {
     g_hist[g_nhist++ % HIST] = target;
+    if (void_sched64_multi && ++void_sched64_ticks >= 4000) void_sched64_preempt();   /* let a queued thread run */
     void (*fn)(CPU *) = find_body(target);
     if (fn) { fn(c); return; }
     const bind_t *b;
