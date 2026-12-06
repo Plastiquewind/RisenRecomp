@@ -1,0 +1,148 @@
+/* COM basics, BSTRs and variants, Uniscribe, sockets and XInput for the 64-bit host. The host offers none of the
+ * services behind them yet, so each call reports what the real one reports when the service is absent: COM classes
+ * are not registered, the network is not ready, no controller is connected. GUIDs and BSTRs do work, since code
+ * uses them without any service. */
+#include "host64.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#undef A0
+#undef A1
+#undef A2
+#undef A3
+#define A0(c) ((c)->rcx)
+#define A1(c) ((c)->rdx)
+#define A2(c) ((c)->r8)
+#define A3(c) ((c)->r9)
+
+#define E_NOTIMPL_ 0x80004001u
+#define REGDB_E_CLASSNOTREG_ 0x80040154u
+#define E_INVALIDARG_ 0x80070057u
+#define E_OUTOFMEMORY_ 0x8007000Eu
+
+static void o_Zero(CPU *c) { c->rax = 0; }
+static void o_NotImpl(CPU *c) { c->rax = E_NOTIMPL_; }
+
+/* ---- ole32 ---- */
+static uint64_t guid_state = 0x9E3779B97F4A7C15ull;
+static uint64_t guid_next(void) {                              /* xorshift64*: unique enough for ids, not for security */
+    guid_state ^= guid_state >> 12; guid_state ^= guid_state << 25; guid_state ^= guid_state >> 27;
+    return guid_state * 0x2545F4914F6CDD1Dull;
+}
+static void o_CoCreateGuid(CPU *c) {
+    uint8_t *g = (uint8_t *)void_guest64_mapped(A0(c), 16);
+    if (!g) { c->rax = E_INVALIDARG_; return; }
+    uint64_t a = guid_next(), b = guid_next();
+    memcpy(g, &a, 8); memcpy(g + 8, &b, 8);
+    g[7] = (uint8_t)((g[7] & 0x0F) | 0x40);                    /* version 4 */
+    g[8] = (uint8_t)((g[8] & 0x3F) | 0x80);
+    c->rax = 0;
+}
+static void o_StringFromGUID2(CPU *c) {                        /* guid, wchar buffer, capacity: 39 with the terminator */
+    const uint8_t *g = (const uint8_t *)void_guest64_mapped(A0(c), 16);
+    int cap = (int)A2(c);
+    uint16_t *w = cap >= 39 ? (uint16_t *)void_guest64_mapped(A1(c), 78) : NULL;
+    if (!g || !w) { c->rax = 0; return; }
+    uint32_t d1; uint16_t d2, d3; memcpy(&d1, g, 4); memcpy(&d2, g + 4, 2); memcpy(&d3, g + 6, 2);
+    char s[40];
+    snprintf(s, sizeof s, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    for (int i = 0; i < 39; i++) w[i] = (uint8_t)s[i];
+    c->rax = 39;
+}
+static int hexv(int ch) { return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1; }
+static void o_IIDFromString(CPU *c) {                          /* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" */
+    const uint16_t *w = (const uint16_t *)void_guest64_mapped(A0(c), 78);
+    uint8_t *g = (uint8_t *)void_guest64_mapped(A1(c), 16);
+    if (!w || !g) { c->rax = E_INVALIDARG_; return; }
+    char s[39];
+    for (int i = 0; i < 38; i++) { if (w[i] > 0x7F || !w[i]) { c->rax = E_INVALIDARG_ ; return; } s[i] = (char)w[i]; }
+    s[38] = 0;
+    static const int dash[] = { 9, 14, 19, 24 };
+    if (s[0] != '{' || s[37] != '}') { c->rax = E_INVALIDARG_; return; }
+    for (int i = 0; i < 4; i++) if (s[dash[i]] != '-') { c->rax = E_INVALIDARG_; return; }
+    uint8_t b[16]; int n = 0;
+    for (int i = 1; i < 37; i++) {
+        if (i == 9 || i == 14 || i == 19 || i == 24) continue;
+        int h = hexv(s[i]), l = hexv(s[i + 1]);
+        if (h < 0 || l < 0) { c->rax = E_INVALIDARG_; return; }
+        b[n++] = (uint8_t)(h * 16 + l); i++;
+    }
+    /* b is the text in order; the first three fields are little-endian in memory */
+    g[0] = b[3]; g[1] = b[2]; g[2] = b[1]; g[3] = b[0]; g[4] = b[5]; g[5] = b[4]; g[6] = b[7]; g[7] = b[6];
+    memcpy(g + 8, b + 8, 8);
+    c->rax = 0;
+}
+static void o_CoCreateInstance(CPU *c) {                       /* rclsid, outer, ctx, riid, ppv(stack 4) */
+    const uint64_t *arg = (const uint64_t *)void_guest64_mapped(c->rsp + 8 + 32, 8);
+    uint64_t *pv = arg ? (uint64_t *)void_guest64_mapped(*arg, 8) : NULL;
+    if (pv) *pv = 0;
+    c->rax = REGDB_E_CLASSNOTREG_;
+}
+static void o_CoTaskMemFree(CPU *c) { if (A0(c)) void_heap64_free(A0(c)); }
+static void o_CoTaskMemAlloc(CPU *c) { c->rax = void_heap64_alloc(A0(c), 0); }
+
+/* ---- oleaut32 (by ordinal): BSTR = length-prefixed UTF-16, the pointer is to the characters ---- */
+static void o_SysAllocStringLen(CPU *c) {                      /* #4: copy len units from the source (may be null) */
+    uint32_t n = (uint32_t)A1(c);
+    uint64_t p = void_heap64_alloc(4 + 2ull * n + 2, 1);
+    if (!p) { c->rax = 0; return; }
+    uint8_t *h = (uint8_t *)void_guest64_ptr(p, 4 + 2ull * n + 2);
+    uint32_t bytes = 2 * n;
+    memcpy(h, &bytes, 4);
+    const void *src = A0(c) && n ? void_guest64_mapped(A0(c), 2ull * n) : NULL;
+    if (src) memcpy(h + 4, src, 2ull * n);
+    c->rax = p + 4;
+}
+static void o_SysAllocString(CPU *c) {                         /* #2 */
+    uint32_t n = 0;
+    if (!A0(c)) { c->rax = 0; return; }
+    for (;; n++) { const uint16_t *w = (const uint16_t *)void_guest64_mapped(A0(c) + 2ull * n, 2); if (!w || !*w) break; }
+    CPU t = *c; t.rdx = n;
+    o_SysAllocStringLen(&t);
+    c->rax = t.rax;
+}
+static void o_SysFreeString(CPU *c) { if (A0(c)) void_heap64_free(A0(c) - 4); }          /* #6 */
+static void o_SysStringLen(CPU *c) {                           /* #7 */
+    const uint32_t *p = A0(c) ? (const uint32_t *)void_guest64_mapped(A0(c) - 4, 4) : NULL;
+    c->rax = p ? *p / 2 : 0;
+}
+static void o_VariantInit(CPU *c) {                            /* #8: VARIANT is 24 bytes on x64 */
+    void *p = void_guest64_mapped(A0(c), 24);
+    if (p) memset(p, 0, 24);
+}
+static void o_VariantClear(CPU *c) {                           /* #9: VT_BSTR (8) owns its string; others own nothing here */
+    uint8_t *p = (uint8_t *)void_guest64_mapped(A0(c), 24);
+    if (!p) { c->rax = E_INVALIDARG_; return; }
+    uint16_t vt; memcpy(&vt, p, 2);
+    if (vt == 8) { uint64_t b; memcpy(&b, p + 8, 8); if (b) void_heap64_free(b - 4); }
+    memset(p, 0, 24);
+    c->rax = 0;
+}
+
+/* ---- wsock32, xinput ---- */
+static void o_WsaNotReady(CPU *c) { c->rax = 10091; }          /* WSASYSNOTREADY */
+static void o_SocketError(CPU *c) { c->rax = (uint32_t)-1; }
+static void o_NoController(CPU *c) { c->rax = 1167; }          /* ERROR_DEVICE_NOT_CONNECTED */
+
+void void_ole64_register(void) {
+    static const struct { const char *dll, *name; void_shim64_fn fn; } t[] = {
+        {"ole32.dll", "CoInitialize", o_Zero}, {"ole32.dll", "CoInitializeEx", o_Zero}, {"ole32.dll", "CoUninitialize", o_Zero},
+        {"ole32.dll", "CoCreateGuid", o_CoCreateGuid}, {"ole32.dll", "StringFromGUID2", o_StringFromGUID2},
+        {"ole32.dll", "IIDFromString", o_IIDFromString}, {"ole32.dll", "CoCreateInstance", o_CoCreateInstance},
+        {"ole32.dll", "CoTaskMemFree", o_CoTaskMemFree}, {"ole32.dll", "CoTaskMemAlloc", o_CoTaskMemAlloc},
+        {"oleaut32.dll", "#2", o_SysAllocString}, {"oleaut32.dll", "#4", o_SysAllocStringLen},
+        {"oleaut32.dll", "#6", o_SysFreeString}, {"oleaut32.dll", "#7", o_SysStringLen},
+        {"oleaut32.dll", "#8", o_VariantInit}, {"oleaut32.dll", "#9", o_VariantClear},
+        {"usp10.dll", "ScriptStringAnalyse", o_NotImpl}, {"usp10.dll", "ScriptStringFree", o_Zero},
+        {"usp10.dll", "ScriptStringCPtoX", o_NotImpl}, {"usp10.dll", "ScriptStringXtoCP", o_NotImpl},
+        {"usp10.dll", "ScriptApplyDigitSubstitution", o_Zero},
+        {"wsock32.dll", "#115", o_WsaNotReady},                /* WSAStartup */
+        {"wsock32.dll", "#19", o_SocketError}, {"wsock32.dll", "#111", o_Zero}, {"wsock32.dll", "#10", o_SocketError},
+        {"wsock32.dll", "#16", o_SocketError}, {"wsock32.dll", "#52", o_Zero}, {"wsock32.dll", "#51", o_Zero},
+        {"wsock32.dll", "#9", o_Zero}, {"wsock32.dll", "#12", o_SocketError}, {"wsock32.dll", "#4", o_SocketError},
+        {"wsock32.dll", "#3", o_SocketError}, {"wsock32.dll", "#23", o_SocketError},
+        {"xinput1_4.dll", "#2", o_NoController},               /* XInputGetState */
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register(t[i].dll, t[i].name, t[i].fn);
+}

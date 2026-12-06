@@ -162,6 +162,10 @@ void void_kernel32_64_register(void);
 
 /* Standard handles, console, environment and code-page conversion calls (host64_io.c). */
 void void_io64_register(void);
+void void_ole64_register(void);                   /* ole32, oleaut32, usp10, wsock32, xinput1_4: GUIDs and BSTRs work, services report absent */
+void void_user32_64_register(void);               /* user32, gdi32 and advapi32 pieces: windows, messages, metrics */
+void void_window64_set_screen(int32_t w, int32_t h);
+int void_window64_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);   /* platform input and events; -1 when the queue is full */
 
 /* Stand-ins for third-party DLLs the host does not run (crash reporting) (host64_thirdparty.c). */
 void void_thirdparty64_register(void);

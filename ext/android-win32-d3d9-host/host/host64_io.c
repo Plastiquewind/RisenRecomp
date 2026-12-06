@@ -303,6 +303,15 @@ static void k_SHGetFolderPathA(CPU *c) {
     c->rax = 0;                                                 /* S_OK */
 }
 
+static void k_SHGetSpecialFolderPathA(CPU *c) {                /* hwnd, path, csidl, create */
+    const char *f = folder_for((uint32_t)A2(c));
+    size_t n = f ? strlen(f) : 0;
+    char *d = f ? (char *)void_guest64_mapped(A1(c), n + 1) : NULL;
+    if (!d) { c->rax = 0; return; }
+    memcpy(d, f, n + 1);
+    c->rax = 1;
+}
+
 /* version.dll: no file carries version resources here, so lookups report that none exist
  * (ERROR_RESOURCE_DATA_NOT_FOUND), as for a file that has none. */
 static void k_NoVersionInfo(CPU *c) { io_error(1812); c->rax = 0; }
@@ -322,6 +331,7 @@ void void_io64_register(void) {
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);
     void_shim64_register("shell32.dll", "SHGetFolderPathA", k_SHGetFolderPathA);
+    void_shim64_register("shell32.dll", "SHGetSpecialFolderPathA", k_SHGetSpecialFolderPathA);
     static const char *ver[] = {"GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW", "GetFileVersionInfoA",
         "GetFileVersionInfoW", "VerQueryValueA", "VerQueryValueW"};
     for (size_t i = 0; i < sizeof ver / sizeof *ver; i++) void_shim64_register("version.dll", ver[i], k_NoVersionInfo);

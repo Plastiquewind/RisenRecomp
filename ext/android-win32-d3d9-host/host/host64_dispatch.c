@@ -84,6 +84,8 @@ static void_shim64_fn find_shim(const char *dll, const char *name) {
 static uint64_t (*g_resolver)(const char *, const char *);
 void void_hle64_set_resolver(uint64_t (*fn)(const char *dll, const char *name)) { g_resolver = fn; }
 
+static void (*find_body(uint64_t target))(CPU *);
+
 int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t base, uint64_t stride) {
     if (g_nbinds >= MAX_BINDS || !stride) return -1;
     bind_t *b = &g_binds[g_nbinds];
@@ -95,6 +97,16 @@ int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t bas
         b->fns[i] = find_shim(imports[i].dll, imports[i].name);
         if (!b->fns[i] && g_resolver) b->fwd[i] = g_resolver(imports[i].dll, imports[i].name);
         if (!b->fns[i] && !b->fwd[i]) missing++;
+        /* An export with no lifted body is data (a static member, a global): the importer reads through the slot, so
+         * the slot holds the real address instead of a call sentinel. */
+        if (b->fwd[i] && !find_body(b->fwd[i])) {
+            uint64_t page = imports[i].slot & ~0xFFFull;               /* the IAT may sit in a read-only section */
+            void_vm64_protect(page, 0x1000, VOID64_PROT_READ | VOID64_PROT_WRITE);
+            uint64_t *slot = (uint64_t *)void_guest64_mapped(imports[i].slot, 8);
+            if (slot) *slot = b->fwd[i];
+            void_vm64_protect(page, 0x1000, VOID64_PROT_READ);
+            b->fwd[i] = 0;
+        }
     }
     b->base = base; b->stride = stride; b->count = count; b->imports = imports;
     g_nbinds++;
@@ -174,6 +186,10 @@ void dispatch(CPU *c, uint64_t target) {
         return;
     }
     if (target == VOID64_HOST_RETURN) { c->rsp += 8; return; }
+    {
+        const uint64_t *ra = (const uint64_t *)void_guest64_mapped(c->rsp, 8);
+        fprintf(stderr, "[stop] guest rip %llx, return address on the stack %llx\n", (unsigned long long)c->rip, ra ? (unsigned long long)*ra : 0ull);
+    }
     fatal("guest control reached 0x%llx, which is neither a lifted function nor an import%.0s%.0s", target, NULL, NULL);
 }
 
