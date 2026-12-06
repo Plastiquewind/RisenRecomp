@@ -1,4 +1,24 @@
 {
   "modules": [
+    {
+      "name": "risen-exe",
+      "file": "Risen.exe",
+      "sha256": "a0c0e1a69c711d41971696506c80243fc29799b8570b642789e6be0f50122f89",
+      "base": "0x140000000",
+      "hle_base": "0xe5e30000",
+      "exe": true,
+      "path": "bin\\Risen.exe",
+      "rebased_sha256": "a0c0e1a69c711d41971696506c80243fc29799b8570b642789e6be0f50122f89"
+    },
+    {
+      "name": "sharedbase",
+      "file": "SharedBase.dll",
+      "sha256": "d7b84c4e4e9d8df2e31f4601eb8f4af42ddcb88b9ad308c81de0b03157f20088",
+      "base": "0x150000000",
+      "hle_base": "0xe5e40000",
+      "exe": false,
+      "path": "bin\\SharedBase.dll",
+      "rebased_sha256": "5cb9ad0943eab9a3e519619623a2242431488c8883fc3a864c3a8f4b9f24a5fc"
+    }
   ]
 }
