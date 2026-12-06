@@ -283,6 +283,16 @@ static void f_SetFilePointerEx(CPU *c) {                     /* h, distance (sig
     if (np) *np = ftell64(o->f);
     c->rax = 1;
 }
+static void f_SetFilePointer(CPU *c) {                       /* h, low (signed 32), high pointer or NULL, method */
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FILE || A3(c) > 2) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0xFFFFFFFFu; return; }
+    int32_t *hi = A2(c) ? (int32_t *)void_guest64_mapped(A2(c), 4) : NULL;
+    int64_t dist = hi ? (int64_t)((uint64_t)(uint32_t)*hi << 32 | (uint32_t)A1(c)) : (int64_t)(int32_t)A1(c);
+    if (fseek64(o->f, dist, A3(c) == 0 ? SEEK_SET : A3(c) == 1 ? SEEK_CUR : SEEK_END)) { f_error(131); c->rax = 0xFFFFFFFFu; return; }
+    int64_t pos = ftell64(o->f);
+    if (hi) *hi = (int32_t)(pos >> 32);
+    c->rax = (uint32_t)pos;
+}
 static void f_GetFileSizeEx(CPU *c) {
     obj_t *o = obj_get(A0(c));
     int64_t *sz = (int64_t *)void_guest64_mapped(A1(c), 8);
@@ -317,7 +327,17 @@ static int exists(const char *host) { struct stat st; return stat(host, &st) == 
 static int is_dir(const char *host) { struct stat st; return stat(host, &st) == 0 && (st.st_mode & S_IFDIR); }
 
 static uint64_t create_file_impl(const char *guest, uint32_t access, uint32_t disp);
+/* Debug switch: HOST64_NO_BINK=1 makes Bink movies "not found", so a game takes the path it has for a missing movie. */
+static int is_bink_movie(const char *path) {
+    size_t n = strlen(path);
+    return n > 4 && (path[n - 4] == '.') && (path[n - 3] | 32) == 'b' && (path[n - 2] | 32) == 'i' && (path[n - 1] | 32) == 'k';
+}
 static uint64_t create_file(const char *guest, uint32_t access, uint32_t disp) {
+    if (is_bink_movie(guest) && getenv("HOST64_NO_BINK")) {
+        f_error(ERR_FILE_NOT_FOUND);
+        if (getenv("HOST64_TRACE_FILES")) fprintf(stderr, "[file] open %s -> hidden (HOST64_NO_BINK)\n", guest);
+        return INVALID_HANDLE;
+    }
     uint64_t h = create_file_impl(guest, access, disp);
     if (getenv("HOST64_TRACE_FILES")) fprintf(stderr, "[file] open %s access %x disp %u -> %s\n", guest, access, disp, h == INVALID_HANDLE ? "FAILED" : "ok");
     return h;
@@ -851,7 +871,7 @@ static void f_OutputDebugStringW(CPU *c) { (void)c; }
 void void_files64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
         {"CloseHandle", f_CloseHandle}, {"GetFileType", f_GetFileType}, {"WriteFile", f_WriteFile}, {"ReadFile", f_ReadFile},
-        {"FlushFileBuffers", f_FlushFileBuffers}, {"SetFilePointerEx", f_SetFilePointerEx}, {"GetFileSizeEx", f_GetFileSizeEx},
+        {"FlushFileBuffers", f_FlushFileBuffers}, {"SetFilePointerEx", f_SetFilePointerEx}, {"SetFilePointer", f_SetFilePointer}, {"GetFileSizeEx", f_GetFileSizeEx},
         {"SetEndOfFile", f_SetEndOfFile}, {"GetFileTime", f_GetFileTime}, {"GetFileInformationByHandle", f_GetFileInformationByHandle},
         {"CreateFileMappingA", f_CreateFileMappingA}, {"MapViewOfFile", f_MapViewOfFile}, {"UnmapViewOfFile", f_UnmapViewOfFile}, {"SetFileTime", f_SetFileTime},
         {"CreateFileW", f_CreateFileW}, {"CreateFileA", f_CreateFileA},

@@ -52,9 +52,13 @@ static void boot_on_thread(void_thread64_t *t, int attach) {
 
 static unsigned long long n_imports;
 static int boot_trace;
+static unsigned long long boot_window_from = ~0ull, boot_window_count;   /* HOST64_TRACE_FROM, HOST64_TRACE_COUNT: trace a window of imports */
+static const char *boot_trace_dll;                                       /* HOST64_TRACE_DLL: trace every import of one DLL */
 static void boot_on_trace(const char *dll, const char *name) {
     n_imports++;
-    if (boot_trace) HOST64_LOG("[import] %s!%s\n", dll, name);
+    if (boot_trace || (n_imports >= boot_window_from && n_imports - boot_window_from < boot_window_count) ||
+        (boot_trace_dll && !boot_strcmp_ci(dll, boot_trace_dll)))
+        HOST64_LOG("[import] %s!%s\n", dll, name);
 }
 static void boot_on_fatal(const char *msg) {
     HOST64_LOG("[stop] %s\n[stop] after %llu imports\n", msg, n_imports);
@@ -79,6 +83,9 @@ typedef struct {
 /* Returns the entry point's result, or a negative value when start-up failed (already logged). */
 static int64_t void_host64_boot(const host64_boot_t *b) {
     boot_trace = b->trace;
+    if (getenv("HOST64_TRACE_FROM")) boot_window_from = strtoull(getenv("HOST64_TRACE_FROM"), NULL, 10);
+    if (getenv("HOST64_TRACE_COUNT")) boot_window_count = strtoull(getenv("HOST64_TRACE_COUNT"), NULL, 10);
+    boot_trace_dll = getenv("HOST64_TRACE_DLL");
     void_host64_set_fatal(boot_on_fatal);
     void_host64_set_trace(boot_on_trace);
     void_process64_set_exit(boot_on_exit_process);

@@ -2,6 +2,7 @@
  * host. Files and handles are in host64_files.c. Strings are
  * converted for UTF-8 (65001) and treated as Latin-1 for every other code page. */
 #include "host64.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -56,6 +57,66 @@ static void k_GetEnvironmentStringsW(CPU *c) {
     c->rax = g_env;
 }
 static void k_FreeEnvironmentStringsW(CPU *c) { c->rax = 1; }
+/* ANSI forms used by a static C runtime's start-up. */
+static void k_GetStartupInfoA(CPU *c) {
+    uint8_t *p = (uint8_t *)void_guest64_mapped(A0(c), 104);
+    if (!p) return;
+    memset(p, 0, 104);
+    uint32_t cb = 104;
+    memcpy(p, &cb, 4);
+}
+static void k_SetHandleCount(CPU *c) { c->rax = (uint32_t)A0(c); }
+static void k_SetErrorMode(CPU *c) { c->rax = 0; }
+static void k_GetLocaleInfoA(CPU *c) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; }     /* the runtime keeps its "C" defaults */
+static void k_GetStringTypeA(CPU *c) {                           /* locale, info, src, n, dst(stack 4) */
+    uint32_t info = (uint32_t)A1(c);
+    int32_t n = (int32_t)A3(c);
+    uint64_t src = A2(c), dst = STK(c, 4);
+    if (info != 1 || !src || !dst) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    if (n < 0) {
+        n = 0;
+        for (;;) { const uint8_t *p = (const uint8_t *)void_guest64_mapped(src + (uint64_t)n, 1); if (!p) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; } n++; if (!*p) break; }
+    }
+    const uint8_t *s = (const uint8_t *)void_guest64_mapped(src, (uint64_t)n);
+    uint16_t *d = (uint16_t *)void_guest64_mapped(dst, 2 * (uint64_t)n);
+    if (!s || !d) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    for (int32_t i = 0; i < n; i++) {
+        unsigned ch = s[i];
+        uint16_t t = 0;
+        if (ch < 128) {
+            if (isupper((int)ch)) t |= 0x001;
+            if (islower((int)ch)) t |= 0x002;
+            if (isdigit((int)ch)) t |= 0x004;
+            if (isspace((int)ch)) t |= 0x008;
+            if (ispunct((int)ch)) t |= 0x010;
+            if (iscntrl((int)ch)) t |= 0x020;
+            if (ch == ' ' || ch == '\t') t |= 0x040;
+            if (isxdigit((int)ch)) t |= 0x080;
+            if (isalpha((int)ch)) t |= 0x100;
+        }
+        d[i] = t;
+    }
+    c->rax = 1;
+}
+static void k_LCMapStringA(CPU *c) {                             /* locale, flags, src, n, dst(stack 4), cap(stack 5) */
+    uint32_t flags = (uint32_t)A1(c);
+    int32_t n = (int32_t)A3(c), dstcap = (int32_t)STK(c, 5);
+    uint64_t src = A2(c), dst = STK(c, 4);
+    if (!src || !n || dstcap < 0) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    if (n < 0) {
+        n = 0;
+        for (;;) { const uint8_t *p = (const uint8_t *)void_guest64_mapped(src + (uint64_t)n, 1); if (!p) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; } n++; if (!*p) break; }
+    }
+    if (!dstcap) { c->rax = (uint64_t)n; return; }
+    if (dstcap < n) { io_error(ERR_INSUFFICIENT_BUFFER); c->rax = 0; return; }
+    const uint8_t *s = (const uint8_t *)void_guest64_mapped(src, (uint64_t)n);
+    uint8_t *d = (uint8_t *)void_guest64_mapped(dst, (uint64_t)n);
+    if (!s || !d) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    for (int32_t i = 0; i < n; i++)
+        d[i] = s[i] >= 128 ? s[i] : (flags & 0x200) ? (uint8_t)toupper(s[i]) : (flags & 0x100) ? (uint8_t)tolower(s[i]) : s[i];
+    c->rax = (uint64_t)n;
+}
+static void k_VectoredHandler(CPU *c) { c->rax = 1; }            /* Add/Remove: a handle that nothing ever runs */
 
 /* ---- code pages ---- */
 static void k_IsValidCodePage(CPU *c) {
@@ -325,6 +386,10 @@ void void_io64_register(void) {
         {"GetStdHandle", k_GetStdHandle}, {"SetStdHandle", k_SetStdHandle},
         {"GetConsoleMode", k_GetConsoleMode}, {"WriteConsoleW", k_WriteConsoleW}, {"GetConsoleCP", k_GetConsoleCP}, {"AreFileApisANSI", k_AreFileApisANSI},
         {"GetEnvironmentStringsW", k_GetEnvironmentStringsW}, {"FreeEnvironmentStringsW", k_FreeEnvironmentStringsW},
+        {"GetEnvironmentStrings", k_GetEnvironmentStringsW}, {"FreeEnvironmentStringsA", k_FreeEnvironmentStringsW},
+        {"GetStartupInfoA", k_GetStartupInfoA}, {"SetHandleCount", k_SetHandleCount}, {"SetErrorMode", k_SetErrorMode},
+        {"GetLocaleInfoA", k_GetLocaleInfoA}, {"GetStringTypeA", k_GetStringTypeA}, {"LCMapStringA", k_LCMapStringA},
+        {"AddVectoredExceptionHandler", k_VectoredHandler}, {"RemoveVectoredExceptionHandler", k_VectoredHandler},
         {"IsValidCodePage", k_IsValidCodePage}, {"GetCPInfo", k_GetCPInfo},
         {"MultiByteToWideChar", k_MultiByteToWideChar}, {"WideCharToMultiByte", k_WideCharToMultiByte},
         {"GetStringTypeW", k_GetStringTypeW}, {"LCMapStringW", k_LCMapStringW}, {"LCMapStringEx", k_LCMapStringW},

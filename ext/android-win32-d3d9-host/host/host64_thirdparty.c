@@ -81,15 +81,8 @@ static void dc_create(CPU *c) {
     c->rax = 1;                                                /* DiscordResult_ServiceUnavailable */
 }
 
-/* Bink video: no decoder yet, so BinkOpen fails and a game skips its movies. The other calls only matter after a
- * successful open, but they exist so the imports resolve. */
-static void bk_one(CPU *c) { c->rax = 1; }
-
+/* Bink video is not shimmed: a game's binkw64.dll is lifted like its other modules and decodes for real. */
 void void_thirdparty64_register(void) {
-    static const char *bink[] = { "BinkOpen", "BinkClose", "BinkCopyToBuffer", "BinkDoFrame", "BinkGetTrackID", "BinkGoto",
-        "BinkNextFrame", "BinkOpenWaveOut", "BinkSetSoundOnOff", "BinkSetVolume", "BinkWait" };
-    for (unsigned i = 0; i < sizeof bink / sizeof *bink; i++) void_shim64_register("binkw64.dll", bink[i], s_noop);
-    void_shim64_register("binkw64.dll", "BinkSetSoundSystem", bk_one);
     void_shim64_register("discord_game_sdk.dll", "DiscordCreate", dc_create);
     static const char *steam_noop[] = { "SteamAPI_RestartAppIfNecessary", "SteamAPI_RegisterCallback",
         "SteamAPI_UnregisterCallback", "SteamAPI_RunCallbacks", "SteamAPI_Shutdown", "SteamAPI_GetHSteamUser" };

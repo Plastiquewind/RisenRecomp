@@ -211,6 +211,8 @@ static uint64_t create_window(CPU *c, int wide) {
     if (fail) { win->used = 0; return 0; }
     if (style & WS_VISIBLE) win->visible = 1;
     if (!parent) g_main_hwnd = h_;
+    fprintf(stderr, "[window] created %llx class %s title \"%s\" parent %llx style %x\n", (unsigned long long)h_, k->name, win->title,
+            (unsigned long long)parent, style);
     return h_;
 }
 static void u_CreateWindowExA(CPU *c) { c->rax = create_window(c, 0); }
@@ -331,6 +333,14 @@ static uint64_t set_long(wnd_t *w, int32_t idx, uint64_t v, int wide) {
         if (idx >= 0 && (size_t)idx + (wide ? 8u : 4u) <= sizeof w->extra) memcpy(w->extra + idx, &v, wide ? 8 : 4);
     }
     return old;
+}
+static void u_GetActiveWindow(CPU *c) { c->rax = g_main_hwnd; }
+static void u_GetDesktopWindow(CPU *c) { c->rax = 0x10; }                    /* a handle that no window of ours has */
+static void u_GetWindowNone(CPU *c) { c->rax = 0; }
+static void u_GetWindowThreadProcessId(CPU *c) {
+    uint32_t *pid = A1(c) ? (uint32_t *)void_guest64_mapped(A1(c), 4) : NULL;
+    if (pid) *pid = 1;
+    c->rax = 1;
 }
 static void u_GetWindowLongA(CPU *c) { wnd_t *w = u_by_hwnd(A0(c)); c->rax = w ? (uint32_t)get_long(w, (int32_t)A1(c), 0) : 0; if (!w) u_error(ERR_INVALID_WINDOW); }
 static void u_GetWindowLongPtrA(CPU *c) { wnd_t *w = u_by_hwnd(A0(c)); c->rax = w ? get_long(w, (int32_t)A1(c), 1) : 0; if (!w) u_error(ERR_INVALID_WINDOW); }
@@ -476,13 +486,32 @@ static int32_t g_cursor_x, g_cursor_y, g_cursor_count;
 static volatile uint8_t g_keys[256];
 static volatile uint32_t g_mouse_buttons;
 void void_input64_attach(void) { g_input_attached = 1; }
+/* The set-1 scan code of a virtual key on a US layout (what MapVirtualKey gives), and whether it is an extended key. */
+static uint32_t input_scancode(uint32_t vk, uint32_t *ext) {
+    static const uint8_t letters[26] = { 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                         0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C };
+    *ext = 0;
+    if (vk >= 'A' && vk <= 'Z') return letters[vk - 'A'];
+    if (vk >= '1' && vk <= '9') return vk - '1' + 2;
+    if (vk == '0') return 11;
+    if (vk >= 0x70 && vk <= 0x79) return vk - 0x70 + 0x3B;                 /* F1-F10 */
+    switch (vk) {
+    case 0x1B: return 0x01;  case 0x08: return 0x0E;  case 0x09: return 0x0F;  case 0x0D: return 0x1C;
+    case 0x20: return 0x39;  case 0x10: return 0x2A;  case 0x11: return 0x1D;  case 0x12: return 0x38;
+    case 0x25: *ext = 1; return 0x4B;  case 0x26: *ext = 1; return 0x48;
+    case 0x27: *ext = 1; return 0x4D;  case 0x28: *ext = 1; return 0x50;
+    default: return 0;
+    }
+}
 void void_input64_key(uint32_t vk, int down) {
     if (vk >= 256) return;
     int was = g_keys[vk] != 0;
     g_keys[vk] = down ? 0x80 : 0;
     uint64_t hwnd = g_main_hwnd;
+    fprintf(stderr, "[input] key %u %s to window %llx\n", vk, down ? "down" : "up", (unsigned long long)hwnd);
     if (!hwnd) return;
-    uint64_t lp = 1u | (uint64_t)(down ? (was ? 0x40000000u : 0u) : 0xC0000000u);
+    uint32_t ext = 0, scan = input_scancode(vk, &ext);          /* lParam: repeat, scan code, extended bit, previous/transition */
+    uint64_t lp = 1u | (uint64_t)scan << 16 | (uint64_t)ext << 24 | (uint64_t)(down ? (was ? 0x40000000u : 0u) : 0xC0000000u);
     void_window64_post(hwnd, down ? 0x100u : 0x101u, vk, lp);   /* WM_KEYDOWN / WM_KEYUP */
     if (down) {                                                 /* WM_CHAR for what TranslateMessage would produce */
         uint32_t ch = vk >= 'A' && vk <= 'Z' ? vk + 32 : (vk >= '0' && vk <= '9') || vk == 0x20 ? vk : vk == 0x0D ? 0x0D : vk == 0x1B ? 0x1B : vk == 0x08 ? 0x08 : 0;
@@ -646,6 +675,9 @@ void void_user32_64_register(void) {
         {"user32.dll", "GetClientRect", u_GetClientRect}, {"user32.dll", "GetWindowRect", u_GetWindowRect},
         {"user32.dll", "AdjustWindowRectEx", u_AdjustWindowRectEx}, {"user32.dll", "MoveWindow", u_MoveWindow},
         {"user32.dll", "SetWindowPos", u_SetWindowPos}, {"user32.dll", "SetWindowTextW", u_SetWindowTextW},
+        {"user32.dll", "GetActiveWindow", u_GetActiveWindow}, {"user32.dll", "GetTopWindow", u_GetActiveWindow},
+        {"user32.dll", "GetDesktopWindow", u_GetDesktopWindow}, {"user32.dll", "GetWindow", u_GetWindowNone},
+        {"user32.dll", "GetWindowThreadProcessId", u_GetWindowThreadProcessId},
         {"user32.dll", "GetWindowLongA", u_GetWindowLongA}, {"user32.dll", "GetWindowLongPtrA", u_GetWindowLongPtrA},
         {"user32.dll", "SetWindowLongA", u_SetWindowLongA}, {"user32.dll", "SetWindowLongPtrA", u_SetWindowLongPtrA},
         {"user32.dll", "ClientToScreen", u_ClientToScreen}, {"user32.dll", "ScreenToClient", u_ScreenToClient},

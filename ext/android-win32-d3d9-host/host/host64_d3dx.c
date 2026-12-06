@@ -448,6 +448,81 @@ static void d_CreateCubeTextureFromFileExA(CPU *c) {
 }
 static void d_FilterTexture(CPU *c) { c->rax = DX_OK; }        /* the levels come from the file; nothing to regenerate yet */
 
+/* D3DXLoadSurfaceFromSurface(dst, dstPalette, dstRect, src, srcPalette, srcRect, filter, colorKey): copies a rectangle
+ * between surfaces, scaling with nearest sampling. Same-format surfaces and the 32-bit ARGB/XRGB pair are copied here;
+ * anything else goes to StretchRect on the surface's device. */
+typedef struct { int32_t l, t, r, b; } tx_rect;
+static int tx_surface_desc(CPU *c, uint64_t surf, uint32_t *format, uint32_t *w, uint32_t *h, uint64_t scratch) {
+    if (tx_com(c, surf, 12, &scratch, 1) != DX_OK) return 0;                      /* GetDesc */
+    const uint32_t *d = (const uint32_t *)void_guest64_mapped(scratch, 32);
+    if (!d) return 0;
+    *format = d[0]; *w = d[6]; *h = d[7];
+    return 1;
+}
+static int tx_rect_in(uint64_t va, uint32_t w, uint32_t h, tx_rect *out) {
+    const tx_rect *r = va ? (const tx_rect *)void_guest64_mapped(va, 16) : NULL;
+    if (!r) { out->l = 0; out->t = 0; out->r = (int32_t)w; out->b = (int32_t)h; return 1; }
+    *out = *r;
+    return out->l >= 0 && out->t >= 0 && out->r > out->l && out->b > out->t && (uint32_t)out->r <= w && (uint32_t)out->b <= h;
+}
+static uint32_t tx_stretch_fallback(CPU *c, uint64_t dst, uint64_t dst_rect, uint64_t src, uint64_t src_rect, uint32_t filter, uint64_t scratch) {
+    uint64_t *dev = (uint64_t *)void_guest64_mapped(scratch, 8);
+    if (!dev) return 0x8876086Cu;
+    *dev = 0;
+    if (tx_com(c, src, 3, &scratch, 1) != DX_OK || !*dev) return 0x8876086Cu;     /* GetDevice */
+    uint64_t device = *dev;
+    uint64_t a[5] = { src, src_rect, dst, dst_rect, filter == 1 ? 0u : filter == 2 ? 1u : 2u };   /* NONE, POINT, LINEAR */
+    uint32_t hr = (uint32_t)tx_com(c, device, 34, a, 5);                          /* StretchRect */
+    tx_com(c, device, 2, NULL, 0);                                                /* Release */
+    return hr;
+}
+static void d_LoadSurfaceFromSurface(CPU *c) {
+    uint64_t dst = A0(c), dst_rect_va = A2(c), src = A3(c), src_rect_va = dx_stack(c, 5);
+    uint32_t filter = (uint32_t)dx_stack(c, 6);
+    uint64_t scratch = void_heap64_alloc(64, 1);
+    uint32_t df = 0, dw = 0, dh = 0, sf = 0, sw = 0, sh = 0, hr = 0x8876086Cu;    /* D3DERR_INVALIDCALL */
+    tx_rect dr, sr;
+    if (!scratch || !dst || !src || !tx_surface_desc(c, dst, &df, &dw, &dh, scratch) ||
+        !tx_surface_desc(c, src, &sf, &sw, &sh, scratch) ||
+        !tx_rect_in(dst_rect_va, dw, dh, &dr) || !tx_rect_in(src_rect_va, sw, sh, &sr)) {
+        if (scratch) void_heap64_free(scratch);
+        c->rax = hr;
+        return;
+    }
+    int dblk, sblk;
+    uint32_t dunit = tx_format_unit(df, &dblk), sunit = tx_format_unit(sf, &sblk);
+    int argb_pair = (df == 21 || df == 22) && (sf == 21 || sf == 22);
+    int simple = !dblk && !sblk && dunit && dunit == sunit && (df == sf || argb_pair);
+    if (simple) {
+        uint64_t lr_d = scratch + 32, lr_s = scratch + 48;                        /* two D3DLOCKED_RECTs, 16 bytes each */
+        uint64_t dla[3] = { lr_d, dst_rect_va, 0 }, sla[3] = { lr_s, src_rect_va, 0x10 };   /* D3DLOCK_READONLY */
+        if (tx_com(c, dst, 13, dla, 3) == DX_OK) {
+            if (tx_com(c, src, 13, sla, 3) == DX_OK) {
+                const uint8_t *ld = (const uint8_t *)void_guest64_mapped(lr_d, 16), *ls = (const uint8_t *)void_guest64_mapped(lr_s, 16);
+                int32_t dp = ld ? *(const int32_t *)ld : 0, sp = ls ? *(const int32_t *)ls : 0;
+                uint32_t cw = (uint32_t)(dr.r - dr.l), ch = (uint32_t)(dr.b - dr.t), cs = (uint32_t)(sr.r - sr.l), cr = (uint32_t)(sr.b - sr.t);
+                uint8_t *db = dp > 0 ? (uint8_t *)void_guest64_mapped(*(const uint64_t *)(ld + 8), (uint64_t)dp * ch) : NULL;
+                const uint8_t *sb = sp > 0 ? (const uint8_t *)void_guest64_mapped(*(const uint64_t *)(ls + 8), (uint64_t)sp * cr) : NULL;
+                if (db && sb) {
+                    for (uint32_t y = 0; y < ch; y++) {
+                        const uint8_t *srow = sb + (uint64_t)sp * ((uint64_t)y * cr / ch);
+                        uint8_t *drow = db + (uint64_t)dp * y;
+                        if (cw == cs && ch == cr) memcpy(drow, srow, (size_t)cw * dunit);
+                        else for (uint32_t x = 0; x < cw; x++) memcpy(drow + (size_t)x * dunit, srow + (size_t)((uint64_t)x * cs / cw) * dunit, dunit);
+                        if (df == 21 && sf == 22) for (uint32_t x = 0; x < cw; x++) drow[(size_t)x * 4 + 3] = 0xFF;
+                    }
+                    hr = DX_OK;
+                }
+                tx_com(c, src, 14, NULL, 0);
+            }
+            tx_com(c, dst, 14, NULL, 0);
+        }
+    }
+    if (hr != DX_OK) hr = tx_stretch_fallback(c, dst, dst_rect_va, src, src_rect_va, filter, scratch);
+    void_heap64_free(scratch);
+    c->rax = hr;
+}
+
 void void_d3dx64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
         {"D3DXCreateBuffer", d_CreateBuffer}, {"D3DXCreateFontA", d_CreateFont}, {"D3DXCreateFontW", d_CreateFont},
@@ -458,7 +533,7 @@ void void_d3dx64_register(void) {
         {"D3DXCreateTextureFromFileInMemoryEx", d_CreateTextureFromFileInMemoryEx},
         {"D3DXCreateCubeTextureFromFileInMemoryEx", d_CreateCubeTextureFromFileInMemoryEx},
         {"D3DXCreateTextureFromFileExA", d_CreateTextureFromFileExA}, {"D3DXCreateCubeTextureFromFileExA", d_CreateCubeTextureFromFileExA},
-        {"D3DXFilterTexture", d_FilterTexture},
+        {"D3DXFilterTexture", d_FilterTexture}, {"D3DXLoadSurfaceFromSurface", d_LoadSurfaceFromSurface},
     };
     (void)dx_float_bits; (void)g_dx_free_state;
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("d3dx9_39.dll", t[i].name, t[i].fn);

@@ -205,6 +205,7 @@ static void o_XInputGetState(CPU *c) {
 void void_ole64_register(void) {
     static const struct { const char *dll, *name; void_shim64_fn fn; } t[] = {
         {"ole32.dll", "CoInitialize", o_Zero}, {"ole32.dll", "CoInitializeEx", o_Zero}, {"ole32.dll", "CoUninitialize", o_Zero},
+        {"ole32.dll", "PropVariantClear", o_Zero},
         {"ole32.dll", "CoCreateGuid", o_CoCreateGuid}, {"ole32.dll", "StringFromGUID2", o_StringFromGUID2},
         {"ole32.dll", "IIDFromString", o_IIDFromString}, {"ole32.dll", "CoCreateInstance", o_CoCreateInstance},
         {"ole32.dll", "CoTaskMemFree", o_CoTaskMemFree}, {"ole32.dll", "CoTaskMemAlloc", o_CoTaskMemAlloc},

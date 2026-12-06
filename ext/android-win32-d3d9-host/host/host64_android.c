@@ -191,9 +191,52 @@ static void redirect_stderr(void) {
     if (pthread_create(&thread, NULL, forward_stderr, (void *)(intptr_t)fds[0]) == 0) pthread_detach(thread);
 }
 
+/* A host fault inside lifted code: say where the guest was (the tombstone only has host addresses), then let the
+ * default handler produce the tombstone. */
+#include <signal.h>
+static void on_fault(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    void_thread64_t *t = void_thread64_current();
+    uint64_t fa = (uint64_t)(uintptr_t)info->si_addr;
+    char line[400];
+    if (t && t->cpu)
+        snprintf(line, sizeof line, "[fault] signal %d code %d guest rip %llx rsp %llx fault guest address %llx stack %llx..%llx tid %u",
+                 sig, info->si_code, (unsigned long long)t->cpu->rip, (unsigned long long)t->cpu->rsp,
+                 (unsigned long long)(fa - (uint64_t)(uintptr_t)recomp_guest_base), (unsigned long long)t->stack_alloc,
+                 (unsigned long long)(t->stack_alloc + t->stack_size), t->tid);
+    else
+        snprintf(line, sizeof line, "[fault] signal %d code %d on a thread without a guest CPU, address %llx", sig, info->si_code, (unsigned long long)fa);
+    host64_log("%s", line);
+    signal(sig, SIG_DFL);
+}
+static void install_fault_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+
+/* Progress while the game loads: the import count says whether the guest is working or waiting. */
+static void *heartbeat(void *unused) {
+    (void)unused;
+    unsigned long long last = 0;
+    for (;;) {
+        sleep(10);
+        unsigned long long now = n_imports;
+        host64_log("[host] %llu imports (+%llu in 10 s)", now, now - last);
+        last = now;
+    }
+    return NULL;
+}
+
 static void *run_game(void *unused) {
     (void)unused;
     redirect_stderr();
+    install_fault_handler();
+    pthread_t beat;
+    if (pthread_create(&beat, NULL, heartbeat, NULL) == 0) pthread_detach(beat);
     char command_line[512];
     snprintf(command_line, sizeof command_line, "\"" PORT_GAME_EXE_PATH "\" " PORT_GAME_ARGS "%s", getenv("VOID_EXTRA_ARGS") ? getenv("VOID_EXTRA_ARGS") : "");
     host64_boot_t b = {

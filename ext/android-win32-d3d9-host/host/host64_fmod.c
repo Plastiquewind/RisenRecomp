@@ -27,6 +27,9 @@
 #define A6(c) fm_stack((c), 7)
 
 #define FM_OK 0
+/* What System::getVersion reports: the library's own version (2.01.10, the fmod.dll a game ships), never less than the
+ * headers the game was built with. A game compares it against the minimum it needs and gives up on sound below it. */
+#define FM_LIBRARY_VERSION 0x00020110u
 #define FM_ERR_INVALID_HANDLE 36
 #define FM_ERR_INVALID_PARAM 31
 #define FM_ERR_FILE_NOTFOUND 23
@@ -209,7 +212,7 @@ SHIM(fm_System_Create) {                                         /* FMOD_SYSTEM 
 /* System */
 SHIM(sys_release) { fm_obj *s = fm_get(c->rcx, K_SYSTEM); if (s == g_fm_system) g_fm_system = NULL; RET(s ? FM_OK : FM_ERR_INVALID_HANDLE); }
 SHIM(sys_init) { fm_obj *s = fm_get(c->rcx, K_SYSTEM); if (!s) { RET(FM_ERR_INVALID_HANDLE); return; } s->maxch = (int)A0(c); RET(FM_OK); }
-SHIM(sys_getVersion) { fm_obj *s = fm_get(c->rcx, K_SYSTEM); if (!s) { RET(FM_ERR_INVALID_HANDLE); return; } fm_put32(A0(c), s->header_version); RET(FM_OK); }
+SHIM(sys_getVersion) { fm_obj *s = fm_get(c->rcx, K_SYSTEM); if (!s) { RET(FM_ERR_INVALID_HANDLE); return; } fm_put32(A0(c), s->header_version > FM_LIBRARY_VERSION ? s->header_version : FM_LIBRARY_VERSION); RET(FM_OK); }
 SHIM(sys_getOutput) { fm_put32(A0(c), 2); RET(FM_OK); }                                   /* FMOD_OUTPUTTYPE_NOSOUND */
 SHIM(sys_getSoftwareChannels) { fm_put32(A0(c), 64); RET(FM_OK); }
 SHIM(sys_getSoftwareFormat) { fm_obj *s = fm_get(c->rcx, K_SYSTEM); fm_put32(A0(c), s ? (uint32_t)s->rate : 48000); fm_put32(A1(c), s ? (uint32_t)s->speakermode : 3); fm_put32(A2(c), 0); RET(FM_OK); }
