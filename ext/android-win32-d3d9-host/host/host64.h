@@ -172,6 +172,9 @@ void void_ole64_register(void);                   /* ole32, oleaut32, usp10, wso
 void void_user32_64_register(void);               /* user32, gdi32 and advapi32 pieces: windows, messages, metrics */
 void void_window64_set_screen(int32_t w, int32_t h);
 int void_window64_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);   /* platform input and events; -1 when the queue is full */
+void void_input64_attach(void);                  /* a platform backend feeds input: GetMessage waits for it instead of stopping */
+void void_input64_key(uint32_t vk, int down);     /* a Windows virtual-key code */
+void void_input64_mouse(int32_t x, int32_t y, uint32_t buttons);   /* client pixels; buttons: bit 0 left, 1 right, 2 middle */
 
 /* Stand-ins for third-party DLLs the host does not run (crash reporting) (host64_thirdparty.c). */
 void void_thirdparty64_register(void);

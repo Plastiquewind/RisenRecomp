@@ -151,6 +151,8 @@ typedef struct {
     uint8_t extra[64];
 } wnd_t;
 static wnd_t u_g_wnd[MAX_WINDOWS];
+static volatile uint64_t g_main_hwnd;                           /* the newest top-level window: where input goes */
+static volatile int g_input_attached;
 
 static wnd_t *u_by_hwnd(uint64_t h) {
     if (h < HWND_BASE || (h - HWND_BASE) % HWND_STEP) return NULL;
@@ -208,6 +210,7 @@ static uint64_t create_window(CPU *c, int wide) {
     void_heap64_free(cs);
     if (fail) { win->used = 0; return 0; }
     if (style & WS_VISIBLE) win->visible = 1;
+    if (!parent) g_main_hwnd = h_;
     return h_;
 }
 static void u_CreateWindowExA(CPU *c) { c->rax = create_window(c, 0); }
@@ -352,10 +355,16 @@ static void u_ScreenToClient(CPU *c) {
 typedef struct { uint64_t hwnd; uint32_t msg; uint64_t wp, lp; uint32_t time; int32_t px, py; } qmsg_t;
 static qmsg_t u_g_q[QCAP];
 static unsigned g_qhead, g_qtail;
+/* Platform threads post while a guest thread reads: one spin lock covers the ring (it is held for a few copies). */
+static volatile char g_qlock;
+static void q_lock(void) { while (__atomic_test_and_set(&g_qlock, __ATOMIC_ACQUIRE)) {} }
+static void q_unlock(void) { __atomic_clear(&g_qlock, __ATOMIC_RELEASE); }
 int void_window64_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
-    if (g_qtail - g_qhead >= QCAP) return -1;
+    q_lock();
+    if (g_qtail - g_qhead >= QCAP) { q_unlock(); return -1; }
     qmsg_t *m = &u_g_q[g_qtail++ % QCAP];
     m->hwnd = hwnd; m->msg = msg; m->wp = wp; m->lp = lp; m->time = 0; m->px = m->py = 0;
+    q_unlock();
     return 0;
 }
 static void u_PostMessageA(CPU *c) {
@@ -363,7 +372,14 @@ static void u_PostMessageA(CPU *c) {
     c->rax = void_window64_post(A0(c), (uint32_t)A1(c), A2(c), A3(c)) == 0;
 }
 static void u_SendMessageA(CPU *c) { c->rax = wnd_send(c, A0(c), (uint32_t)A1(c), A2(c), A3(c)); }
+static int wnd_peek_locked(CPU *c, int remove);
 static int wnd_peek(CPU *c, int remove) {
+    q_lock();
+    int found = wnd_peek_locked(c, remove);
+    q_unlock();
+    return found;
+}
+static int wnd_peek_locked(CPU *c, int remove) {
     uint64_t msgp = A0(c), hwnd = A1(c);
     uint32_t lo = (uint32_t)A2(c), hi = (uint32_t)A3(c);
     for (unsigned i = g_qhead; i != g_qtail; i++) {
@@ -385,12 +401,25 @@ static int wnd_peek(CPU *c, int remove) {
 }
 static void u_PeekMessage(CPU *c) { c->rax = wnd_peek(c, (USTK(c, 4) & 1) != 0); }   /* PM_REMOVE */
 static void u_GetMessageA(CPU *c) {
-    if (!wnd_peek(c, 1)) void_host64_fatal("GetMessage would block: no platform event source is attached yet");
+    while (!wnd_peek(c, 1)) {
+        if (!g_input_attached) void_host64_fatal("GetMessage would block: no platform event source is attached yet");
+        void_sched64_sleep(2);
+    }
     uint8_t *o = (uint8_t *)void_guest64_mapped(A0(c), 48);
     uint32_t m; memcpy(&m, o + 8, 4);
     c->rax = m != 0x0012;                                       /* WM_QUIT ends the loop */
 }
-static void u_WaitMessage(CPU *c) { (void)c; void_host64_fatal("WaitMessage would block: no platform event source is attached yet"); }
+static void u_WaitMessage(CPU *c) {
+    if (!g_input_attached) void_host64_fatal("WaitMessage would block: no platform event source is attached yet");
+    for (;;) {
+        q_lock();
+        int pending = g_qtail != g_qhead;
+        q_unlock();
+        if (pending) break;
+        void_sched64_sleep(2);
+    }
+    c->rax = 1;
+}
 static void u_TranslateMessage(CPU *c) { c->rax = 0; }          /* no WM_CHAR synthesis from key messages yet */
 static void u_DispatchMessage(CPU *c) {
     const uint8_t *m = (const uint8_t *)void_guest64_mapped(A0(c), 48);
@@ -442,6 +471,39 @@ static void u_One(CPU *c) { c->rax = 1; }
 static void u_Zero(CPU *c) { c->rax = 0; }
 
 static int32_t g_cursor_x, g_cursor_y, g_cursor_count;
+
+/* ---- platform input: key and button state for GetKeyState / GetAsyncKeyState, and the messages a window gets ---- */
+static volatile uint8_t g_keys[256];
+static volatile uint32_t g_mouse_buttons;
+void void_input64_attach(void) { g_input_attached = 1; }
+void void_input64_key(uint32_t vk, int down) {
+    if (vk >= 256) return;
+    int was = g_keys[vk] != 0;
+    g_keys[vk] = down ? 0x80 : 0;
+    uint64_t hwnd = g_main_hwnd;
+    if (!hwnd) return;
+    uint64_t lp = 1u | (uint64_t)(down ? (was ? 0x40000000u : 0u) : 0xC0000000u);
+    void_window64_post(hwnd, down ? 0x100u : 0x101u, vk, lp);   /* WM_KEYDOWN / WM_KEYUP */
+    if (down) {                                                 /* WM_CHAR for what TranslateMessage would produce */
+        uint32_t ch = vk >= 'A' && vk <= 'Z' ? vk + 32 : (vk >= '0' && vk <= '9') || vk == 0x20 ? vk : vk == 0x0D ? 0x0D : vk == 0x1B ? 0x1B : vk == 0x08 ? 0x08 : 0;
+        if (ch) void_window64_post(hwnd, 0x102u, ch, lp);
+    }
+}
+/* The pointer in client pixels and the buttons held (bit 0 left, 1 right, 2 middle). */
+void void_input64_mouse(int32_t x, int32_t y, uint32_t buttons) {
+    uint64_t hwnd = g_main_hwnd;
+    uint64_t lp = (uint64_t)(uint16_t)y << 16 | (uint16_t)x;
+    uint32_t changed = buttons ^ g_mouse_buttons, mk = (buttons & 1 ? 1u : 0) | (buttons & 2 ? 2u : 0) | (buttons & 4 ? 0x10u : 0);
+    static const uint32_t vks[3] = { 1, 2, 4 }, downs[3] = { 0x201, 0x204, 0x207 };
+    int moved = x != g_cursor_x || y != g_cursor_y;
+    g_cursor_x = x; g_cursor_y = y; g_mouse_buttons = buttons;
+    for (int i = 0; i < 3; i++) g_keys[vks[i]] = buttons >> i & 1 ? 0x80 : 0;
+    if (!hwnd) return;
+    if (moved) void_window64_post(hwnd, 0x200u, mk, lp);       /* WM_MOUSEMOVE */
+    for (int i = 0; i < 3; i++)
+        if (changed >> i & 1) void_window64_post(hwnd, downs[i] + (buttons >> i & 1 ? 0u : 1u), mk, lp);
+}
+static void u_GetKeyState(CPU *c) { uint32_t vk = (uint32_t)A0(c); c->rax = vk < 256 && g_keys[vk] ? 0x8000u : 0; }
 static void u_GetCursorPos(CPU *c) {
     if (!void_guest64_mapped(A0(c), 8)) { u_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
     u_wr_i32(A0(c), g_cursor_x); u_wr_i32(A0(c) + 4, g_cursor_y);
@@ -601,7 +663,7 @@ void void_user32_64_register(void) {
         {"user32.dll", "LoadImageA", u_Handle}, {"user32.dll", "LoadBitmapW", u_Handle}, {"user32.dll", "GetSysColorBrush", u_Handle},
         {"user32.dll", "GetSystemMetrics", u_GetSystemMetrics}, {"user32.dll", "SystemParametersInfoW", u_SystemParametersInfoW},
         {"user32.dll", "GetDoubleClickTime", u_GetDoubleClickTime}, {"user32.dll", "GetKeyNameTextW", u_GetKeyNameTextW},
-        {"user32.dll", "GetKeyState", u_Zero}, {"user32.dll", "GetAsyncKeyState", u_Zero},
+        {"user32.dll", "GetKeyState", u_GetKeyState}, {"user32.dll", "GetAsyncKeyState", u_GetKeyState},
         {"user32.dll", "RegisterRawInputDevices", u_One}, {"user32.dll", "GetRawInputData", u_Zero},
         {"user32.dll", "MessageBoxA", u_MessageBoxA}, {"user32.dll", "MessageBoxW", u_MessageBoxW},
         {"user32.dll", "SetRect", u_SetRect}, {"user32.dll", "PtInRect", u_PtInRect},

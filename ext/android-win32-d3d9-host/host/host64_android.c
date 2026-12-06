@@ -5,7 +5,8 @@
  *
  * Where the files are: the game's data under PORT_PART_GAME (default PORT_GAME_STORAGE "/game"), the lifted modules'
  * rebased images under PORT_PART_IMAGES (default PORT_GAME_STORAGE "/images"), userdata from nativeStart. Input
- * (nativeKey, nativeGamepad) is accepted and dropped until the window queue of host64_user32.c is thread-safe. */
+ * reaches the guest through void_input64_key (nativeKey, Windows virtual-key codes); nativeGamepad is accepted and
+ * dropped, and the pointer (void_input64_mouse) has no JNI entry point until the activity sends touches. */
 #define RECOMP_TLS _Thread_local
 #include <android/log.h>
 #include <android/native_window.h>
@@ -206,6 +207,7 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     int error = part_folder(game_dir, sizeof game_dir, "PORT_PART_GAME", PORT_GAME_STORAGE "/game");
     if (!error) error = part_folder(images_dir, sizeof images_dir, "PORT_PART_IMAGES", PORT_GAME_STORAGE "/images");
     if (error) return error;
+    void_input64_attach();                                  /* GetMessage waits for the keys nativeKey posts */
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, PORT_HOST_STACK_SIZE);
@@ -226,7 +228,8 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStatus)(JNIEnv *env, jclass 
 }
 
 JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeKey)(JNIEnv *env, jclass type, jint vk, jboolean down) {
-    (void)env; (void)type; (void)vk; (void)down;
+    (void)env; (void)type;
+    if (game_started && vk > 0 && vk < 256) void_input64_key((uint32_t)vk, down != JNI_FALSE);
 }
 
 JNIEXPORT jboolean JNICALL PORT_JNI(GameActivity, nativeGamepad)(JNIEnv *env, jclass type, jboolean present, jint buttons, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {
