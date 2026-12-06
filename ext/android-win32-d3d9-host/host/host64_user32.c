@@ -608,7 +608,7 @@ void void_user32_64_register(void) {
         {"user32.dll", "DrawTextA", u_DrawText}, {"user32.dll", "DrawTextW", u_DrawText}, {"user32.dll", "DrawTextExA", u_DrawText},
         {"user32.dll", "DrawTextExW", u_DrawText}, {"user32.dll", "FillRect", u_One}, {"user32.dll", "FrameRect", u_One},
         {"user32.dll", "DrawFocusRect", u_One}, {"user32.dll", "DrawFrameControl", u_One}, {"user32.dll", "DrawCaption", u_One},
-        {"user32.dll", "DrawIconEx", u_One},
+        {"user32.dll", "DrawIconEx", u_One}, {"user32.dll", "SetLayeredWindowAttributes", u_One},
         {"gdi32.dll", "CreateCompatibleDC", u_GetDC}, {"gdi32.dll", "DeleteDC", u_One}, {"gdi32.dll", "DeleteObject", u_One},
         {"gdi32.dll", "GetDeviceCaps", g_GetDeviceCaps}, {"gdi32.dll", "CreateFontIndirectW", u_Handle},
         {"gdi32.dll", "CreateSolidBrush", u_Handle}, {"gdi32.dll", "GetStockObject", u_Handle},
