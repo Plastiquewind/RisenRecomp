@@ -73,9 +73,54 @@ static void o_IIDFromString(CPU *c) {                          /* "{xxxxxxxx-xxx
     memcpy(g + 8, b + 8, 8);
     c->rax = 0;
 }
+/* A COM object made of host shims: [vtable][unused], the vtable one dynamic import sentinel per slot. */
+static uint64_t make_com_object(const char *tag, const void_shim64_fn *fns, int nslots) {
+    uint64_t vt = void_heap64_alloc(8ull * (uint64_t)nslots, 1), obj = void_heap64_alloc(16, 1);
+    uint64_t *v = (uint64_t *)void_guest64_mapped(vt, 8ull * (uint64_t)nslots), *o = (uint64_t *)void_guest64_mapped(obj, 16);
+    if (!vt || !obj || !v || !o) return 0;
+    for (int i = 0; i < nslots; i++) {
+        char *name = (char *)malloc(48);
+        if (!name) return 0;
+        snprintf(name, 48, "%s.%d", tag, i);
+        void_shim64_register("hostcom", name, fns[i]);
+        v[i] = void_hle64_dynamic("hostcom", name);
+    }
+    o[0] = vt;
+    return obj;
+}
+
+/* IDxDiagProvider: the game asks for display information to log and to size its settings. This host has no DxDiag
+ * data, so the provider initialises and has no containers: every container lookup reports failure, as on a system
+ * whose DxDiag database cannot be read. */
+static uint64_t g_dxdiag_root;
+static void o_ComRef(CPU *c) { c->rax = 1; }
+static void o_ComQI(CPU *c) { uint64_t *pv = (uint64_t *)void_guest64_mapped(A2(c), 8); if (pv) *pv = 0; c->rax = 0x80004002u; }   /* E_NOINTERFACE */
+static void o_ComFail(CPU *c) { c->rax = 0x80004005u; }                                                                       /* E_FAIL */
+static void o_DxDiagGetRoot(CPU *c) {
+    uint64_t *pv = (uint64_t *)void_guest64_mapped(A1(c), 8);
+    if (!pv) { c->rax = E_INVALIDARG_; return; }
+    if (!g_dxdiag_root) {
+        static const void_shim64_fn fns[] = { o_ComQI, o_ComRef, o_ComRef, o_ComFail, o_ComFail, o_ComFail, o_ComFail, o_ComFail, o_ComFail };
+        g_dxdiag_root = make_com_object("dxdiag_container", fns, (int)(sizeof fns / sizeof *fns));
+    }
+    *pv = g_dxdiag_root;
+    c->rax = g_dxdiag_root ? 0 : E_OUTOFMEMORY_;
+}
+static uint64_t g_dxdiag;
 static void o_CoCreateInstance(CPU *c) {                       /* rclsid, outer, ctx, riid, ppv(stack 4) */
     const uint64_t *arg = (const uint64_t *)void_guest64_mapped(c->rsp + 8 + 32, 8);
     uint64_t *pv = arg ? (uint64_t *)void_guest64_mapped(*arg, 8) : NULL;
+    static const uint8_t dxdiag_provider[16] = { 0x71,0x80,0x5B,0xA6, 0xFE,0x3B, 0x13,0x42, 0x9A,0x5B,0x49,0x1D,0xA4,0x46,0x1C,0xA7 };
+    const uint8_t *clsid = (const uint8_t *)void_guest64_mapped(A0(c), 16);
+    if (pv && clsid && !memcmp(clsid, dxdiag_provider, 16)) {
+        if (!g_dxdiag) {                                       /* Initialize, GetRootContainer after IUnknown */
+            static const void_shim64_fn fns[] = { o_ComQI, o_ComRef, o_ComRef, o_Zero, o_DxDiagGetRoot };
+            g_dxdiag = make_com_object("dxdiag_provider", fns, (int)(sizeof fns / sizeof *fns));
+        }
+        *pv = g_dxdiag;
+        c->rax = g_dxdiag ? 0 : E_OUTOFMEMORY_;
+        return;
+    }
     if (pv) *pv = 0;
     c->rax = REGDB_E_CLASSNOTREG_;
 }

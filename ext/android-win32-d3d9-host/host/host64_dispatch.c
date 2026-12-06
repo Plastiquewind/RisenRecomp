@@ -180,6 +180,9 @@ int void_dispatch64_history(uint64_t *out, int max) {
     return n;
 }
 
+static uint64_t g_cur_import;
+uint64_t void_dispatch64_import_target(void) { return g_cur_import; }
+
 void dispatch(CPU *c, uint64_t target) {
     g_hist[g_nhist++ % HIST] = target;
     void (*fn)(CPU *) = find_body(target);
@@ -193,6 +196,7 @@ void dispatch(CPU *c, uint64_t target) {
             fatal("unimplemented import %.0llu%s!%s", 0, b->imports[i].dll, b->imports[i].name);
             return;
         }
+        g_cur_import = target;
         b->fns[i](c);
         c->rsp += 8;                                         /* the shim returns for its guest caller: pop the return address */
         return;

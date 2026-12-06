@@ -22,6 +22,8 @@
 #include "../host/host64_user32.c"
 #include "../host/host64_ole.c"
 #include "../host/host64_files.c"
+#include "../host/host64_d3d9.c"
+#include "d3d9_null64.c"
 #include <stdio.h>
 #include <windows.h>
 
@@ -116,6 +118,7 @@ int main(int argc, char **argv) {
     void_user32_64_register();
     void_ole64_register();
     void_files64_register();
+    void_d3d9_64_register();
     void_hle64_set_resolver(void_modules64_resolve);
     {   /* the game as the guest sees it, backed by the install (RISEN_DIR) and a scratch profile (HOST64_DATA) */
         const char *game = getenv("RISEN_DIR"), *data = getenv("HOST64_DATA");

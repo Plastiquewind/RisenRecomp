@@ -203,6 +203,11 @@ uint64_t void_modules64_resolve(const char *dll, const char *name);
 /* A callable sentinel for (dll, name), for GetProcAddress: the shim, a lifted export, or a stub that stops naming
  * the import when called. The same pair always gives the same address. 0 when the table is full. */
 uint64_t void_hle64_dynamic(const char *dll, const char *name);
+/* Direct3D 9 (host64_d3d9.c): Direct3DCreate9 and the guest's COM objects over the native bridge. */
+void void_d3d9_64_register(void);
+
+/* The import sentinel the shim now running was called through: lets one shim serve many imports (COM method tables). */
+uint64_t void_dispatch64_import_target(void);
 
 /* Resolve an import that no shim answers to the export of a lifted module (cross-module call). Returns the guest
  * address, or 0. Set before void_hle64_bind. */
