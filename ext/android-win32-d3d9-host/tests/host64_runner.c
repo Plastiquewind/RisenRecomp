@@ -27,6 +27,7 @@
 #include "../host/host64_fmod.c"
 #include "../host/host64_d3d9.c"
 #include "../host/host64_d3dx.c"
+#include "../host/host64_fx.c"
 #include "d3d9_null64.c"
 #include <stdio.h>
 
@@ -134,7 +135,7 @@ int main(int argc, char **argv) {
     void_files64_register();
     void_fmod64_register();
     void_d3d9_64_register();
-    void_d3dx64_register();
+    void_d3dx64_register(); void_fx64_register();
     void_hle64_set_resolver(void_modules64_resolve);
     {   /* the game as the guest sees it, backed by the install (RISEN_DIR) and a scratch profile (HOST64_DATA) */
         const char *game = getenv("RISEN_DIR"), *data = getenv("HOST64_DATA");

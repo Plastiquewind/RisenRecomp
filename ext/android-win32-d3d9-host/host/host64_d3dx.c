@@ -232,18 +232,6 @@ static void d_CreateEffectPool(CPU *c) {
     c->rax = *pv ? DX_OK : DX_E_OUTOFMEMORY;
 }
 
-/* D3DXCreateEffect(device, data, size, defines, include, flags, pool, ppEffect, ppErrors): what the game hands over. */
-static void d_CreateEffect(CPU *c) {
-    uint64_t data = A1(c);
-    uint32_t size = (uint32_t)A2(c);
-    const uint8_t *p = (const uint8_t *)void_guest64_mapped(data, size ? size : 1);
-    char head[161] = {0};
-    if (p) for (uint32_t i = 0; i < 160 && i < size; i++) head[i] = p[i] >= 32 && p[i] < 127 ? (char)p[i] : '.';
-    fprintf(stderr, "[d3dx] D3DXCreateEffect: %u bytes, flags 0x%llx, first bytes %02x %02x %02x %02x \"%s\"\n", size,
-            (unsigned long long)dx_stack(c, 5), p ? p[0] : 0, p && size > 1 ? p[1] : 0, p && size > 2 ? p[2] : 0, p && size > 3 ? p[3] : 0, head);
-    void_host64_fatal("D3DXCreateEffect is not implemented yet");
-}
-
 /* ---- textures: DDS files only (what the game ships), loaded through the device's own COM methods ---- */
 #define DX_E_INVALIDDATA 0x88760B59u
 #define DX_E_NOTFOUND 0x88760866u
@@ -466,7 +454,6 @@ void void_d3dx64_register(void) {
         {"D3DXCreateSprite", d_CreateSprite}, {"D3DXGetFVFVertexSize", d_GetFVFVertexSize},
         {"D3DXGetShaderSize", d_GetShaderSize}, {"D3DXVec3Normalize", d_Vec3Normalize},
         {"D3DXMatrixOrthoOffCenterLH", d_MatrixOrthoOffCenterLH}, {"D3DXCreateEffectPool", d_CreateEffectPool},
-        {"D3DXCreateEffect", d_CreateEffect},
         {"D3DXGetImageInfoFromFileInMemory", d_GetImageInfoFromFileInMemory}, {"D3DXGetImageInfoFromFileA", d_GetImageInfoFromFileA},
         {"D3DXCreateTextureFromFileInMemoryEx", d_CreateTextureFromFileInMemoryEx},
         {"D3DXCreateCubeTextureFromFileInMemoryEx", d_CreateCubeTextureFromFileInMemoryEx},

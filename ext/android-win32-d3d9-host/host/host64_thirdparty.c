@@ -74,7 +74,15 @@ static void st_context_init(CPU *c) {
     c->rax = d + 16;
 }
 
+/* DiscordCreate(version, params, &core): the client is not running, which a game treats as "no Discord". */
+static void dc_create(CPU *c) {
+    uint64_t *pv = (uint64_t *)void_guest64_mapped(c->r8, 8);
+    if (pv) *pv = 0;
+    c->rax = 1;                                                /* DiscordResult_ServiceUnavailable */
+}
+
 void void_thirdparty64_register(void) {
+    void_shim64_register("discord_game_sdk.dll", "DiscordCreate", dc_create);
     static const char *steam_noop[] = { "SteamAPI_RestartAppIfNecessary", "SteamAPI_RegisterCallback",
         "SteamAPI_UnregisterCallback", "SteamAPI_RunCallbacks", "SteamAPI_Shutdown", "SteamAPI_GetHSteamUser" };
     for (unsigned i = 0; i < sizeof steam_noop / sizeof *steam_noop; i++) void_shim64_register("steam_api64.dll", steam_noop[i], s_noop);

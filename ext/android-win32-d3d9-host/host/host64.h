@@ -234,6 +234,7 @@ int void_files64_resolve(const char *guest, char *host, size_t cap);
 
 /* D3DX 9 (host64_d3dx.c). */
 void void_d3dx64_register(void);
+void void_fx64_register(void);
 
 /* The import sentinel the shim now running was called through: lets one shim serve many imports (COM method tables). */
 uint64_t void_dispatch64_import_target(void);
