@@ -1890,11 +1890,48 @@ class Lifter:
                 break
         return targets
 
+    def _decode_past_inline_tables(self, code, start, insns):
+        """Keep decoding after a table of switch offsets that sits inline in the code.
+
+        The CRT's memcpy and similar hand-written routines end a dispatch sequence
+            lea r9, [image base] / mov ecx, [r9 + r8*4 + table] / add rcx, r9 / jmp rcx
+        with the table of 32-bit image-relative offsets right behind the `jmp`,
+        and the arms behind the table. A linear decode stops at the first table
+        byte, so every arm would be lost and the first indirect jump into one
+        would reach an address the dispatcher does not know. Read the table
+        (entries are image-relative offsets into this extent; it ends where the
+        lowest target begins), then resume decoding at that target.
+        """
+        end = start + len(code)
+        for _ in range(64):
+            if not insns:
+                break
+            last = insns[-1]
+            tail = last.address + last.size
+            if tail >= end or last.mnemonic != 'jmp' or not last.operands or last.operands[0].type != X86_OP_REG:
+                break
+            limit, i = end, 0
+            while tail + 4 * i + 4 <= limit:
+                at = tail - start + 4 * i
+                off = int.from_bytes(code[at:at + 4], 'little', signed=True)
+                t = (self.image_lo + off) & 0xFFFFFFFFFFFFFFFF
+                if not (tail <= t < end) or t < tail + 4 * (i + 1):
+                    break
+                limit = min(limit, t)
+                i += 1
+            if not i or limit >= end:
+                break
+            more = strip_bnd(self.md.disasm(code[limit - start:], limit))
+            if not more:
+                break
+            insns = insns + more
+        return insns
+
     eh_funcs = frozenset()
 
     def lift_function(self, code, start, name=None):
         self.jumptables = {}
-        insns = strip_bnd(self.md.disasm(code, start))
+        insns = self._decode_past_inline_tables(code, start, strip_bnd(self.md.disasm(code, start)))
         end = start + len(code)
 
         # An extent that ends mid-instruction: read the few extra bytes that
