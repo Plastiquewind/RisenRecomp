@@ -13,6 +13,13 @@
 uint8_t *recomp_guest_base;
 static uint64_t g_size;
 static uint64_t g_arena_lo, g_arena_hi;
+static uint8_t *g_pages;             /* one bit per page: committed */
+
+static void mark(uint64_t va, uint64_t size, int on) {
+    for (uint64_t p = va / VOID64_PAGE, e = (va + size) / VOID64_PAGE; p < e; p++) {
+        if (on) g_pages[p >> 3] |= (uint8_t)(1u << (p & 7)); else g_pages[p >> 3] &= (uint8_t)~(1u << (p & 7));
+    }
+}
 
 typedef struct { uint64_t base, size; } region_t;
 static region_t *g_regions;          /* allocations in the arena, sorted by base */
@@ -44,6 +51,8 @@ int void_guest64_reserve(uint64_t size) {
     if (p == MAP_FAILED) p = NULL;
 #endif
     if (!p) return -1;
+    g_pages = (uint8_t *)calloc((size_t)(size / VOID64_PAGE / 8 + 1), 1);
+    if (!g_pages) return -1;
     recomp_guest_base = (uint8_t *)p;
     g_size = size;
     g_arena_lo = g_arena_hi = 0;
@@ -57,6 +66,14 @@ void *void_guest64_ptr(uint64_t va, uint64_t len) {
     return recomp_guest_base + va;
 }
 
+void *void_guest64_mapped(uint64_t va, uint64_t len) {
+    if (!void_guest64_ptr(va, len ? len : 1)) return NULL;
+    uint64_t first = va / VOID64_PAGE, last = (va + (len ? len : 1) - 1) / VOID64_PAGE;
+    for (uint64_t p = first; p <= last; p++)
+        if (!(g_pages[p >> 3] & (1u << (p & 7)))) return NULL;
+    return recomp_guest_base + va;
+}
+
 static int in_window(uint64_t va, uint64_t size) {
     return recomp_guest_base && !(va & (VOID64_PAGE - 1)) && size && va < g_size && ROUND(size) <= g_size - va;
 }
@@ -66,12 +83,16 @@ int void_vm64_commit(uint64_t va, uint64_t size, int prot) {
     size = ROUND(size);
 #ifdef _WIN32
     VirtualFree(recomp_guest_base + va, size, MEM_DECOMMIT);   /* committing live pages would keep their contents */
-    return VirtualAlloc(recomp_guest_base + va, size, MEM_COMMIT, win_prot(prot)) ? 0 : -1;
+    if (!VirtualAlloc(recomp_guest_base + va, size, MEM_COMMIT, win_prot(prot))) return -1;
+    mark(va, size, 1);
+    return 0;
 #else
     /* A fresh anonymous mapping over the range is zero-filled, which mprotect alone would not give for pages
      * that were committed before. */
     void *p = mmap(recomp_guest_base + va, size, posix_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    return p == MAP_FAILED ? -1 : 0;
+    if (p == MAP_FAILED) return -1;
+    mark(va, size, 1);
+    return 0;
 #endif
 }
 
@@ -90,11 +111,14 @@ int void_vm64_decommit(uint64_t va, uint64_t size) {
     if (!in_window(va, size)) return -1;
     size = ROUND(size);
 #ifdef _WIN32
+    mark(va, size, 0);
     return VirtualFree(recomp_guest_base + va, size, MEM_DECOMMIT) ? 0 : -1;
 #else
     void *p = mmap(recomp_guest_base + va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
                    -1, 0);
-    return p == MAP_FAILED ? -1 : 0;
+    if (p == MAP_FAILED) return -1;
+    mark(va, size, 0);
+    return 0;
 #endif
 }
 

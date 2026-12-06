@@ -20,7 +20,8 @@ typedef struct {
     uint64_t base, stride;
     uint32_t count;
     const void_import64_t *imports;
-    void_shim64_fn *fns;                 /* per import: the shim, or NULL for the missing stub */
+    void_shim64_fn *fns;                 /* per import: the shim, or NULL */
+    uint64_t *fwd;                       /* per import without a shim: a lifted export it forwards to, or 0 */
 } bind_t;
 static bind_t g_binds[MAX_BINDS];
 static int g_nbinds;
@@ -71,15 +72,20 @@ static void_shim64_fn find_shim(const char *dll, const char *name) {
     return NULL;
 }
 
+static uint64_t (*g_resolver)(const char *, const char *);
+void void_hle64_set_resolver(uint64_t (*fn)(const char *dll, const char *name)) { g_resolver = fn; }
+
 int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t base, uint64_t stride) {
     if (g_nbinds >= MAX_BINDS || !stride) return -1;
     bind_t *b = &g_binds[g_nbinds];
     b->fns = (void_shim64_fn *)calloc(count ? count : 1, sizeof *b->fns);
-    if (!b->fns) return -1;
+    b->fwd = (uint64_t *)calloc(count ? count : 1, sizeof *b->fwd);
+    if (!b->fns || !b->fwd) return -1;
     int missing = 0;
     for (uint32_t i = 0; i < count; i++) {
         b->fns[i] = find_shim(imports[i].dll, imports[i].name);
-        if (!b->fns[i]) missing++;
+        if (!b->fns[i] && g_resolver) b->fwd[i] = g_resolver(imports[i].dll, imports[i].name);
+        if (!b->fns[i] && !b->fwd[i]) missing++;
     }
     b->base = base; b->stride = stride; b->count = count; b->imports = imports;
     g_nbinds++;
@@ -118,6 +124,7 @@ void dispatch(CPU *c, uint64_t target) {
     const bind_t *b;
     uint32_t i;
     if (hle_lookup(target, &b, &i)) {
+        if (!b->fns[i] && b->fwd[i]) { dispatch(c, b->fwd[i]); return; }   /* a lifted export: it returns for itself */
         if (!b->fns[i]) {
             fatal("unimplemented import %.0llu%s!%s", 0, b->imports[i].dll, b->imports[i].name);
             return;

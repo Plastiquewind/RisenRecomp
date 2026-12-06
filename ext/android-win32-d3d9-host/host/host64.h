@@ -31,6 +31,10 @@ void *void_guest64_ptr(uint64_t va, uint64_t len);
 #define VOID64_PROT_WRITE 2
 #define VOID64_PROT_EXEC  4
 
+/* Like void_guest64_ptr, but NULL unless every page of [va, va+len) is committed: what a shim uses for a pointer the
+ * game passed, since a null or stale guest pointer is the game's bug, not the host's crash. */
+void *void_guest64_mapped(uint64_t va, uint64_t len);
+
 /* Make [va, va+size) usable (zero-filled) at exactly `va`; for the loader mapping an image. 0 on success. */
 int void_vm64_commit(uint64_t va, uint64_t size, int prot);
 int void_vm64_protect(uint64_t va, uint64_t size, int prot);
@@ -127,6 +131,28 @@ int void_pe64_map(const uint8_t *file, size_t size, uint64_t expected_base, cons
                   uint32_t nimports, uint64_t hle_base, uint64_t hle_stride, void_pe64_t *out, const char **err);
 /* An export of a mapped image by name (ordinal ignored) or, with name NULL, by ordinal. 0 if absent or forwarded. */
 uint64_t void_pe64_export(const void_pe64_t *m, const char *name, uint32_t ordinal);
+
+/* ---- guest heap (host64_heap.c) -------------------------------------------------------------------------- */
+
+/* malloc-style allocator for guest memory, 16-byte aligned, on top of the arena. Size classes up to 128 KiB come from
+ * 1 MiB chunks and are recycled; larger blocks are arena allocations of their own. Callers hold the host lock. */
+uint64_t void_heap64_alloc(uint64_t size, int zero);
+int void_heap64_free(uint64_t va);                 /* -1 when va was not returned by void_heap64_alloc */
+uint64_t void_heap64_size(uint64_t va);            /* usable size, 0 when unknown */
+uint64_t void_heap64_realloc(uint64_t va, uint64_t size, int zero);
+
+/* ---- kernel32 and friends (host64_kernel32.c) ------------------------------------------------------------- */
+
+/* Register the shims of this file with the dispatcher. Call before void_hle64_bind. */
+void void_kernel32_64_register(void);
+
+/* The command line GetCommandLineA/W return, and what ExitProcess / TerminateProcess do (default: exit). */
+void void_process64_set_command_line(const char *line);
+void void_process64_set_exit(void (*fn)(uint32_t code));
+
+/* Resolve an import that no shim answers to the export of a lifted module (cross-module call). Returns the guest
+ * address, or 0. Set before void_hle64_bind. */
+void void_hle64_set_resolver(uint64_t (*fn)(const char *dll, const char *name));
 
 #ifdef __cplusplus
 }
