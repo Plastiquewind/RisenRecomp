@@ -19,6 +19,96 @@
       "exe": false,
       "path": "bin\\SharedBase.dll",
       "rebased_sha256": "5cb9ad0943eab9a3e519619623a2242431488c8883fc3a864c3a8f4b9f24a5fc"
+    },
+    {
+      "name": "ffcore",
+      "file": "FFCore.dll",
+      "sha256": "f67f53fb58d93aa92e729cdd3e86a5566bacec82897cec094cea48583ff6344a",
+      "base": "0x160000000",
+      "hle_base": "0xe5e50000",
+      "exe": false,
+      "path": "bin\\FFCore.dll",
+      "rebased_sha256": "92b9a042c0cc2387abd30bb4d09e09fd38f7eef64337dad0162a069f97cdd33b"
+    },
+    {
+      "name": "ffc",
+      "file": "FFC.dll",
+      "sha256": "1d3ddd2420b271f560237816fa33687ae0288d845e1d15c0e2bdb4a85e1a98d5",
+      "base": "0x170000000",
+      "hle_base": "0xe5e60000",
+      "exe": false,
+      "path": "bin\\FFC.dll",
+      "rebased_sha256": "5cb89befbc331f0a73bdae53e446c9ab24329166cb638820a32b50288e2e092e"
+    },
+    {
+      "name": "filesystem2",
+      "file": "FileSystem2.dll",
+      "sha256": "d0e4aad4c6f424e83c6dbe9e91a9f0f82ccd1f338a6a2e3606279ddf193f895a",
+      "base": "0x180000000",
+      "hle_base": "0xe5e70000",
+      "exe": false,
+      "path": "bin\\FileSystem2.dll",
+      "rebased_sha256": "d0e4aad4c6f424e83c6dbe9e91a9f0f82ccd1f338a6a2e3606279ddf193f895a"
+    },
+    {
+      "name": "engine",
+      "file": "Engine.dll",
+      "sha256": "89ff6dcc07053e876948b02faa3a098fc66b9443d7e0c7e5525ecaa7a7b07c76",
+      "base": "0x190000000",
+      "hle_base": "0xe5e80000",
+      "exe": false,
+      "path": "bin\\Engine.dll",
+      "rebased_sha256": "b4be4d2fc512c3fed4b75130ef264585a699cd3ab0284a3b0d35e995f5ded1f9"
+    },
+    {
+      "name": "game",
+      "file": "Game.dll",
+      "sha256": "63d7c9a6df9dc69d9fe3f768dff840adcf8f402d32cd20326b647abf9e239fd3",
+      "base": "0x1a0000000",
+      "hle_base": "0xe5e90000",
+      "exe": false,
+      "path": "bin\\Game.dll",
+      "rebased_sha256": "a8a2096ff50b451d11ef0eeba5cce1a9a59c48bab1c32037ae7ef86fbe13add3"
+    },
+    {
+      "name": "script",
+      "file": "Script.dll",
+      "sha256": "40b5a9334d136b2e87231afefce211838c5dfe7d063f0edc55834bb6ef5a4549",
+      "base": "0x1b0000000",
+      "hle_base": "0xe5ea0000",
+      "exe": false,
+      "path": "bin\\Script.dll",
+      "rebased_sha256": "f53da55d818175be0afbb8e271f84ae83e4c1dd2dfa46f1d23de9246d2896c83"
+    },
+    {
+      "name": "gui2",
+      "file": "GUI2.dll",
+      "sha256": "4623b38166d4baae79acbbb0e122ec21b7bdec4413e093ca2e0493fd8e9e8bbb",
+      "base": "0x1c0000000",
+      "hle_base": "0xe5eb0000",
+      "exe": false,
+      "path": "bin\\GUI2.dll",
+      "rebased_sha256": "1f495964f89d188509f85e9e4c09a14ac50944a2a8c9b257fce0f8444ec39208"
+    },
+    {
+      "name": "importer",
+      "file": "Importer.dll",
+      "sha256": "30a91473dd3573abba7a0ff8342bf2a096a37b635a42ee55ef9056e4cd94a5d8",
+      "base": "0x1d0000000",
+      "hle_base": "0xe5ec0000",
+      "exe": false,
+      "path": "bin\\Importer.dll",
+      "rebased_sha256": "1f2560fc3789eeab8988425bd59d5dffb8eb16d303c7e5fc4245c9c8599066c2"
+    },
+    {
+      "name": "music",
+      "file": "Music.dll",
+      "sha256": "b1139742335eec88ce4acfbeae5136602b96e762e0670486b419af9e60e9d4c0",
+      "base": "0x1e0000000",
+      "hle_base": "0xe5ed0000",
+      "exe": false,
+      "path": "bin\\Music.dll",
+      "rebased_sha256": "67d822e6e872d6b69a461e573a69f35c1fb30cfa600a48b5a597936f8ab3c34c"
     }
   ]
 }
