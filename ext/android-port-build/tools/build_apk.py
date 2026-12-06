@@ -139,22 +139,36 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "build/apk" / port.APK_NAME)
     parser.add_argument("--version", help="versionName such as 0.2.0-dev (default: the v* tag on HEAD, else the "
                         "manifest's); versionCode follows from it")
+    parser.add_argument("--host64", action="store_true",
+                        help="A 64-bit game: package build/android/lib<library>.so made by tools/build_android64.py with "
+                             "the DXVK bridge library and libc++ (no native audio or Turnip yet)")
     args = parser.parse_args()
     strip = port.llvm_bin() / "llvm-strip.exe"
     tools = port.build_tools()
     android = port.android_jar()
     java = port.java_bin()
     library = args.library or ROOT / "build/android" / port.LIBRARY_FILE
-    if not args.library:
+    if not args.library and not args.host64:
         run(sys.executable, Path(__file__).resolve().parent / "build_android.py", "--shared")
     library = library.resolve()
     data = library.read_bytes()
     if len(data) < 64 or data[:5] != b"\x7fELF\x02" or struct.unpack_from("<HH", data, 16) != (3, 183):
         parser.error("The APK requires an AArch64 ELF shared library")
-    runtime, pinned, licenses = native_dependencies()
+    if args.host64:
+        dxvk_out = port.NATIVE / "build/dxvk"
+        runtime = {name: dxvk_out / name for name in ("libdxvk_d3d9.so", "libc++_shared.so")}
+        for path in runtime.values():
+            if not path.is_file():
+                parser.error(f"missing {path}: python ext/android-port-native-libs/tools/build_dxvk.py")
+        pinned = {path: sha(path) for path in runtime.values()}
+        licenses = [path for path in (port.NATIVE / "reference/dxvk/LICENSE",) if path.is_file()]
+        built = {"sha256": hashlib.sha256(data).hexdigest()}
+    else:
+        runtime, pinned, licenses = native_dependencies()
     native_pins = {path.relative_to(ROOT).as_posix(): digest for path, digest in pinned.items()}
-    built = json.loads(library.with_suffix(".json").read_text())
-    if built.get("sha256") != hashlib.sha256(data).hexdigest() or built.get("native_dependencies") != native_pins:
+    if not args.host64:
+        built = json.loads(library.with_suffix(".json").read_text())
+    if built.get("sha256") != hashlib.sha256(data).hexdigest() or (not args.host64 and built.get("native_dependencies") != native_pins):
         parser.error("Game library receipt does not match the current native audio/DXVK bundle; rebuild it first")
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -288,7 +302,7 @@ def main():
                "package": port.manifest_package(), "native_dependencies": native_pins,
                "signer_certificate_sha256": certificate_sha or "debug keystore build/android/debug.keystore",
                "renderers": [m["id"] for m in port.port_spec().get("renderers", {}).get("modes", [])],
-               "audio": "OpenAL Soft / Oboe AAudio",
+               "audio": "none yet (64-bit host)" if args.host64 else "OpenAL Soft / Oboe AAudio",
                "launcher": {"package": prepared["package"], "commit": port_launcher.git_commit(LAUNCHER),
                             "probe_sha256": probe_sha},
                "gameplay": "NOT YET VERIFIED"}
