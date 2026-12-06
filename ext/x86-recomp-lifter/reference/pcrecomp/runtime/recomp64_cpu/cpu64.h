@@ -63,7 +63,11 @@ typedef struct CPU {
 
 /* Set by the host: the host address of guest address 0, and the TEB of the running thread (gs:). */
 extern uint8_t *recomp_guest_base;
-extern uint8_t *recomp_gs_base;
+/* A host with several guest threads builds with -DRECOMP_TLS=_Thread_local, so gs: is per thread. */
+#ifndef RECOMP_TLS
+#define RECOMP_TLS
+#endif
+extern RECOMP_TLS uint8_t *recomp_gs_base;
 
 /* The global dispatcher: runs the lifted body at a guest address. Provided by the generated dispatch table. */
 void dispatch(CPU *c, uint64_t target);
