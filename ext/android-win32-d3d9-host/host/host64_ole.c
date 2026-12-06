@@ -168,7 +168,39 @@ static void o_VariantClear(CPU *c) {                           /* #9: VT_BSTR (8
 /* ---- wsock32, xinput ---- */
 static void o_WsaNotReady(CPU *c) { c->rax = 10091; }          /* WSASYSNOTREADY */
 static void o_SocketError(CPU *c) { c->rax = (uint32_t)-1; }
-static void o_NoController(CPU *c) { c->rax = 1167; }          /* ERROR_DEVICE_NOT_CONNECTED */
+/* XInputGetState (xinput1_4 ordinal 2) for user 0: the pad a platform backend reports through void_input64_gamepad,
+ * as XINPUT_STATE { DWORD packet; XINPUT_GAMEPAD { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } }. A platform
+ * thread writes, a guest thread reads: one spin lock covers the few words. */
+static volatile char g_pad_lock;
+static struct { int present; uint32_t packet; uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; } g_pad;
+void void_input64_gamepad(int present, uint32_t buttons, uint32_t lt, uint32_t rt, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    #define PAD16(v) ((int16_t)((v) < -32768 ? -32768 : (v) > 32767 ? 32767 : (v)))
+    #define PAD8(v) ((uint8_t)((v) < 0 ? 0 : (v) > 255 ? 255 : (v)))
+    while (__atomic_test_and_set(&g_pad_lock, __ATOMIC_ACQUIRE)) {}
+    int changed = g_pad.present != (present != 0) || g_pad.buttons != (uint16_t)buttons || g_pad.lt != PAD8((int32_t)lt) ||
+                  g_pad.rt != PAD8((int32_t)rt) || g_pad.lx != PAD16(lx) || g_pad.ly != PAD16(ly) || g_pad.rx != PAD16(rx) || g_pad.ry != PAD16(ry);
+    if (changed) {
+        g_pad.present = present != 0; g_pad.buttons = (uint16_t)buttons; g_pad.lt = PAD8((int32_t)lt); g_pad.rt = PAD8((int32_t)rt);
+        g_pad.lx = PAD16(lx); g_pad.ly = PAD16(ly); g_pad.rx = PAD16(rx); g_pad.ry = PAD16(ry);
+        g_pad.packet++;
+    }
+    __atomic_clear(&g_pad_lock, __ATOMIC_RELEASE);
+    #undef PAD16
+    #undef PAD8
+}
+static void o_XInputGetState(CPU *c) {
+    uint8_t *o = (uint8_t *)void_guest64_mapped(c->rdx, 16);
+    if ((uint32_t)c->rcx != 0 || !o) { c->rax = (uint32_t)c->rcx > 3 ? 87 : 1167; return; }   /* ERROR_INVALID_PARAMETER / ERROR_DEVICE_NOT_CONNECTED */
+    while (__atomic_test_and_set(&g_pad_lock, __ATOMIC_ACQUIRE)) {}
+    int present = g_pad.present;
+    uint8_t raw[16];
+    memcpy(raw, &g_pad.packet, 4); memcpy(raw + 4, &g_pad.buttons, 2); raw[6] = g_pad.lt; raw[7] = g_pad.rt;
+    memcpy(raw + 8, &g_pad.lx, 2); memcpy(raw + 10, &g_pad.ly, 2); memcpy(raw + 12, &g_pad.rx, 2); memcpy(raw + 14, &g_pad.ry, 2);
+    __atomic_clear(&g_pad_lock, __ATOMIC_RELEASE);
+    if (!present) { c->rax = 1167; return; }                       /* ERROR_DEVICE_NOT_CONNECTED */
+    memcpy(o, raw, 16);
+    c->rax = 0;
+}
 
 void void_ole64_register(void) {
     static const struct { const char *dll, *name; void_shim64_fn fn; } t[] = {
@@ -187,7 +219,7 @@ void void_ole64_register(void) {
         {"wsock32.dll", "#16", o_SocketError}, {"wsock32.dll", "#52", o_Zero}, {"wsock32.dll", "#51", o_Zero},
         {"wsock32.dll", "#9", o_Zero}, {"wsock32.dll", "#12", o_SocketError}, {"wsock32.dll", "#4", o_SocketError},
         {"wsock32.dll", "#3", o_SocketError}, {"wsock32.dll", "#23", o_SocketError},
-        {"xinput1_4.dll", "#2", o_NoController},               /* XInputGetState */
+        {"xinput1_4.dll", "#2", o_XInputGetState},               /* XInputGetState */
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register(t[i].dll, t[i].name, t[i].fn);
 }

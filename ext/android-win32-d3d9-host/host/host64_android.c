@@ -5,8 +5,9 @@
  *
  * Where the files are: the game's data under PORT_PART_GAME (default PORT_GAME_STORAGE "/game"), the lifted modules'
  * rebased images under PORT_PART_IMAGES (default PORT_GAME_STORAGE "/images"), userdata from nativeStart. Input
- * reaches the guest through void_input64_key (nativeKey, Windows virtual-key codes); nativeGamepad is accepted and
- * dropped, and the pointer (void_input64_mouse) has no JNI entry point until the activity sends touches. */
+ * reaches the guest through void_input64_key (nativeKey, Windows virtual-key codes) and void_input64_gamepad
+ * (nativeGamepad, the state XInputGetState reports); the pointer (void_input64_mouse) has no JNI entry point until
+ * the activity sends touches. */
 #define RECOMP_TLS _Thread_local
 #include <android/log.h>
 #include <android/native_window.h>
@@ -233,8 +234,10 @@ JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeKey)(JNIEnv *env, jclass typ
 }
 
 JNIEXPORT jboolean JNICALL PORT_JNI(GameActivity, nativeGamepad)(JNIEnv *env, jclass type, jboolean present, jint buttons, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {
-    (void)env; (void)type; (void)present; (void)buttons; (void)lt; (void)rt; (void)lx; (void)ly; (void)rx; (void)ry;
-    return JNI_FALSE;
+    (void)env; (void)type;
+    if (!game_started) return JNI_FALSE;
+    void_input64_gamepad(present != JNI_FALSE, (uint32_t)buttons, (uint32_t)lt, (uint32_t)rt, lx, ly, rx, ry);
+    return present != JNI_FALSE;                            /* the game sees the pad: the activity may hide its touch controls */
 }
 
 JNIEXPORT jstring JNICALL PORT_JNI(GameActivity, nativeGpuStrings)(JNIEnv *env, jclass type) {
