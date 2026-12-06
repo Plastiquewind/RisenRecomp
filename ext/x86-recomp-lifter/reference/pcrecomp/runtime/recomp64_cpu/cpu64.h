@@ -85,6 +85,7 @@ static inline uint8_t rd8(uint64_t a) { uint8_t v; memcpy(&v, recomp_host(a), 1)
 static inline uint16_t rd16(uint64_t a) { uint16_t v; memcpy(&v, recomp_host(a), 2); return v; }
 static inline uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, recomp_host(a), 4); return v; }
 static inline uint64_t rd64(uint64_t a) { uint64_t v; memcpy(&v, recomp_host(a), 8); return v; }
+static inline float rdf32(uint64_t a) { float v; memcpy(&v, recomp_host(a), 4); return v; }
 static inline float rdss(uint64_t a) { float v; memcpy(&v, recomp_host(a), 4); return v; }
 static inline double rdsd(uint64_t a) { double v; memcpy(&v, recomp_host(a), 8); return v; }
 static inline XMM rdxm(uint64_t a) { XMM v; memcpy(&v, recomp_host(a), 16); return v; }
