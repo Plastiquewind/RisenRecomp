@@ -18,6 +18,7 @@
 #include "../host/host64_cpuid.c"
 #include "../host/host64_io.c"
 #include "../host/host64_thirdparty.c"
+#include "../host/host64_crt.c"
 #include <stdio.h>
 #include <windows.h>
 
@@ -95,6 +96,7 @@ int main(int argc, char **argv) {
     void_modules64_register();
     void_io64_register();
     void_thirdparty64_register();
+    void_crt64_register();
     void_hle64_set_resolver(void_modules64_resolve);
 
     void_pe64_t pe[NMODS];

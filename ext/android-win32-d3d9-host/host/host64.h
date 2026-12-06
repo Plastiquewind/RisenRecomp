@@ -166,6 +166,10 @@ void void_io64_register(void);
 /* Stand-ins for third-party DLLs the host does not run (crash reporting) (host64_thirdparty.c). */
 void void_thirdparty64_register(void);
 
+/* The imported part of the C runtime: start-up tables, atexit, errno, secure string copies, qsort_s, memory blocks,
+ * OpenMP locks (host64_crt.c). */
+void void_crt64_register(void);
+
 /* The command line GetCommandLineA/W return, and what ExitProcess / TerminateProcess do (default: exit). */
 void void_process64_set_command_line(const char *line);
 void void_process64_set_exit(void (*fn)(uint32_t code));
