@@ -205,6 +205,8 @@ uint64_t void_modules64_resolve(const char *dll, const char *name);
 uint64_t void_hle64_dynamic(const char *dll, const char *name);
 /* Direct3D 9 (host64_d3d9.c): Direct3DCreate9 and the guest's COM objects over the native bridge. */
 void void_d3d9_64_register(void);
+/* D3DX 9 (host64_d3dx.c). */
+void void_d3dx64_register(void);
 
 /* The import sentinel the shim now running was called through: lets one shim serve many imports (COM method tables). */
 uint64_t void_dispatch64_import_target(void);
