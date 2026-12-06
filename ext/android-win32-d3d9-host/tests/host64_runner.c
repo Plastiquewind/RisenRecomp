@@ -24,6 +24,7 @@
 #include "../host/host64_user32.c"
 #include "../host/host64_ole.c"
 #include "../host/host64_files.c"
+#include "../host/host64_fmod.c"
 #include "../host/host64_d3d9.c"
 #include "../host/host64_d3dx.c"
 #include "d3d9_null64.c"
@@ -131,6 +132,7 @@ int main(int argc, char **argv) {
     void_user32_64_register();
     void_ole64_register();
     void_files64_register();
+    void_fmod64_register();
     void_d3d9_64_register();
     void_d3dx64_register();
     void_hle64_set_resolver(void_modules64_resolve);

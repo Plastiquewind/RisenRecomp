@@ -4,6 +4,7 @@
  * present only to stop with a clear message until the host implements them. */
 #include "host64.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define A0(c) ((c)->rcx)
@@ -181,7 +182,69 @@ static void crt_free(CPU *c) { if (A0(c)) void_heap64_free(A0(c)); }
 /* ---- C++ runtime entry points the host cannot serve yet ---- */
 static void crt_unsupported_seh(CPU *c) { (void)c; void_host64_fatal("structured exception handling reached __C_specific_handler (not implemented)"); }
 static void crt_unsupported_cxx(CPU *c) { (void)c; void_host64_fatal("C++ exception handling reached __CxxFrameHandler3 (not implemented)"); }
-static void crt_unsupported_rtti(CPU *c) { (void)c; void_host64_fatal("__RTDynamicCast (RTTI) is not implemented"); }
+/* ---- RTTI (MSVC x64 layout): a vtable's slot -1 holds the CompleteObjectLocator; its image-relative fields lead to the
+ * type descriptor and the class hierarchy (every base with its displacement). dynamic_cast finds the target among them. */
+static uint32_t crt_rd32(uint64_t va) { uint32_t v = 0; const void *p = void_guest64_mapped(va, 4); if (p) memcpy(&v, p, 4); return v; }
+static int crt_same_type(uint64_t a, uint64_t b) {         /* type descriptors: the same address, or the same decorated name */
+    if (a == b) return 1;
+    const char *x = (const char *)void_guest64_mapped(a + 16, 1), *y = (const char *)void_guest64_mapped(b + 16, 1);
+    return x && y && !strcmp(x, y);
+}
+typedef struct { uint64_t base, complete, chd, bca; uint32_t nbases; } rtti_t;
+static int rtti_of(uint64_t subobject, rtti_t *r) {        /* the complete object a subobject belongs to */
+    uint64_t vfptr = crt_rd64(subobject);
+    uint64_t col = vfptr >= 8 ? crt_rd64(vfptr - 8) : 0;
+    if (!col || crt_rd32(col) != 1) return 0;               /* signature 1: the 64-bit locator */
+    r->base = col - crt_rd32(col + 20);
+    uint32_t cd = crt_rd32(col + 8);
+    r->complete = subobject - crt_rd32(col + 4);
+    if (cd) r->complete += (int64_t)(int32_t)crt_rd32(subobject - cd);
+    r->chd = r->base + crt_rd32(col + 16);
+    r->nbases = crt_rd32(r->chd + 8);
+    r->bca = r->base + crt_rd32(r->chd + 12);
+    return r->nbases > 0 && r->nbases < 4096;
+}
+static uint64_t rtti_base_address(const rtti_t *r, uint64_t bcd) {
+    int32_t mdisp = (int32_t)crt_rd32(bcd + 8), pdisp = (int32_t)crt_rd32(bcd + 12), vdisp = (int32_t)crt_rd32(bcd + 16);
+    uint64_t a = r->complete + (int64_t)mdisp;
+    if (pdisp >= 0) {                                       /* a virtual base: its offset is in the vbtable */
+        uint64_t vbt = crt_rd64(r->complete + (uint64_t)pdisp);
+        a = r->complete + (uint64_t)pdisp + (int64_t)(int32_t)crt_rd32(vbt + (uint64_t)(int64_t)vdisp);
+    }
+    return a;
+}
+static void crt_RTDynamicCast(CPU *c) {                    /* inptr, VfDelta, SrcType, TargetType, isReference */
+    uint64_t in = A0(c), target = A3(c);
+    uint32_t is_ref = (uint32_t)((const uint64_t *)void_guest64_mapped(c->rsp + 8 + 32, 8) ? *(const uint64_t *)void_guest64_mapped(c->rsp + 8 + 32, 8) : 0);
+    rtti_t r;
+    if (!in) { c->rax = 0; return; }
+    if (!rtti_of(in + (uint64_t)(int64_t)(int32_t)A1(c), &r)) { c->rax = 0; return; }
+    uint64_t found = 0; int count = 0;
+    for (uint32_t i = 0; i < r.nbases; i++) {
+        uint64_t bcd = r.base + crt_rd32(r.bca + 4ull * i);
+        if (!crt_same_type(r.base + crt_rd32(bcd), target)) continue;
+        if (crt_rd32(bcd + 20) & 0x4) continue;             /* private or protected: not reachable */
+        found = rtti_base_address(&r, bcd);
+        count++;
+    }
+    if (count != 1) {                                       /* none, or ambiguous */
+        if (is_ref) void_host64_fatal("dynamic_cast to a reference failed (std::bad_cast is not implemented)");
+        c->rax = 0;
+        return;
+    }
+    if (getenv("HOST64_TRACE_RTTI")) fprintf(stderr, "[rtti] cast %llx vfdelta %d src %llx tgt %llx(%s) complete %llx -> %llx\n", (unsigned long long)in, (int)A1(c), (unsigned long long)A2(c), (unsigned long long)target, (const char *)void_guest64_mapped(target + 16, 1), (unsigned long long)r.complete, (unsigned long long)found);
+    c->rax = found;
+}
+static void crt_RTCastToVoid(CPU *c) {                     /* dynamic_cast<void*>: the complete object */
+    rtti_t r;
+    c->rax = A0(c) && rtti_of(A0(c), &r) ? r.complete : 0;
+}
+static void crt_RTtypeid(CPU *c) {                         /* typeid(*p): the complete object's type descriptor */
+    rtti_t r;
+    uint64_t vfptr = A0(c) ? crt_rd64(A0(c)) : 0, col = vfptr >= 8 ? crt_rd64(vfptr - 8) : 0;
+    if (!col || !rtti_of(A0(c), &r)) { void_host64_fatal("typeid of a null or non-polymorphic pointer (std::bad_typeid is not implemented)"); return; }
+    c->rax = r.base + crt_rd32(col + 12);
+}
 static void crt_terminate(CPU *c) { (void)c; void_host64_fatal("std::terminate called"); }
 static void crt_purecall(CPU *c) { (void)c; void_host64_fatal("pure virtual function called"); }
 static void crt_nop(CPU *c) { (void)c; }
@@ -216,7 +279,8 @@ void void_crt64_register(void) {
         {"vcruntime140.dll", "memset", crt_memset}, {"vcruntime140.dll", "memcmp", crt_memcmp},
         {"vcruntime140.dll", "__C_specific_handler", crt_unsupported_seh},
         {"vcruntime140.dll", "__CxxFrameHandler3", crt_unsupported_cxx},
-        {"vcruntime140.dll", "__RTDynamicCast", crt_unsupported_rtti},
+        {"vcruntime140.dll", "__RTDynamicCast", crt_RTDynamicCast}, {"vcruntime140.dll", "__RTCastToVoid", crt_RTCastToVoid},
+        {"vcruntime140.dll", "__RTtypeid", crt_RTtypeid},
         {"vcruntime140.dll", "__std_terminate", crt_terminate},
         {"vcruntime140.dll", "__std_type_info_destroy_list", crt_nop},
         {"vcruntime140.dll", "_purecall", crt_purecall},

@@ -227,6 +227,11 @@ uint32_t void_hthread_exit_code(const struct void_hthread *h);
 uint64_t void_handle64_new_thread(struct void_hthread *h);
 struct void_hthread *void_handle64_thread(uint64_t handle);
 
+/* FMOD without an audio device (host64_fmod.c). */
+void void_fmod64_register(void);
+/* A guest path as a host path (host64_files.c); 0 when it lies outside the mapped folders. */
+int void_files64_resolve(const char *guest, char *host, size_t cap);
+
 /* D3DX 9 (host64_d3dx.c). */
 void void_d3dx64_register(void);
 

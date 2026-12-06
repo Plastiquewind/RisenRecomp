@@ -160,6 +160,7 @@ static int map_path(const char *guest, char *host, size_t cap) {
     fold_into(host, cap, rest);
     return 1;
 }
+int void_files64_resolve(const char *guest, char *host, size_t cap) { return map_path(guest, host, cap); }
 void void_files64_set_cwd(const char *guest_dir) { norm_copy(g_cwd, sizeof g_cwd, guest_dir, 0); }
 static int path_ansi(uint64_t va, char *out, size_t cap) {
     for (size_t i = 0; i + 1 < cap; i++) {
