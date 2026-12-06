@@ -12,7 +12,7 @@ and reads `android/game/build.json`, the manifest, `android/port.json`, `config/
 ```powershell
 python ext/android-port-build/tools/build_apk.py                 # from the game repository: build/apk/<apk>
 python ext/android-port-build/tools/build_android.py --shared    # the library only
-python -m unittest tests.test_native_bundle tests.test_native_same_unit_calls tests.test_measure_frames
+python -m unittest tests.test_native_bundle tests.test_native_same_unit_calls tests.test_measure_frames tests.test_exe_icon
 ```
 
 A full build of a large game takes about 15 minutes: run it in the background. Objects are cached by content.

@@ -29,6 +29,7 @@ It is one of the repositories a port is assembled from, each held in the game's 
 | `android/port.json` | The launcher's description (its `app.logTag`, renderers) |
 | `config/modules.json`, `generated/` | The lifted modules and their C |
 | `tools/game_build.py` | Optional: `resources(res)` adds generated resources (an icon from the installed game, artwork) |
+| `tools/exe_icon.py` | A PNG from an icon image in a Windows executable, PNG-encoded or an old DIB (used by `build_apk.icon_from_exe(exe, target)`) |
 | `local.json` | This machine (gitignored): `android_sdk`, `java_home`, `keystore`, `key_alias`, `keystore_password_file` |
 
 ## Tools
@@ -71,7 +72,7 @@ android-37.0, NDK 27.2.12479018), a JDK 17 or newer.
 ## Tests
 
 ```powershell
-python -m unittest tests.test_native_bundle tests.test_native_same_unit_calls tests.test_measure_frames
+python -m unittest tests.test_native_bundle tests.test_native_same_unit_calls tests.test_measure_frames tests.test_exe_icon
 ```
 
 ## License

@@ -18,6 +18,7 @@ import tempfile
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exe_icon
 import port
 from build_android import native_dependencies, sha
 
@@ -58,8 +59,9 @@ FOLDER_LICENSE_TITLES = {
 
 
 def icon_from_exe(exe, target):
-    """The largest image of a Windows executable's first icon group (a PNG), e.g. for the app icon taken from the
-    player's installed game at build time (a game's tools/game_build.py calls it)."""
+    """The largest image of a Windows executable's first icon group as a PNG (PNG-encoded or an old DIB image, see
+    exe_icon.py), e.g. for the app icon taken from the player's installed game at build time (a game's
+    tools/game_build.py calls it)."""
     import pefile
     exe = Path(exe)
     if not exe.is_file():
@@ -86,9 +88,10 @@ def icon_from_exe(exe, target):
         key = (width or 256, bits)
         if best is None or key > best[0]:
             best = (key, icons[icon])
-    data = best[1]
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise SystemExit(f"{exe.name}: the largest icon image is no PNG")
+    try:
+        data = exe_icon.icon_png(best[1])
+    except ValueError as error:
+        raise SystemExit(f"{exe.name}: {error}")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
 
