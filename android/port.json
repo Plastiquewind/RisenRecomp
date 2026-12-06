@@ -28,17 +28,26 @@
   },
   "theme": {
     "background": [
-      "#151B24",
-      "#0A0E13",
-      "#040507"
+      "#1E1812",
+      "#120E0A",
+      "#070504"
     ],
-    "accent": "#A9C1DD",
-    "accentDark": "#4E6A8A",
-    "primaryFill": "#1A2533",
-    "playGlow": "#8FB2D9",
-    "playParticles": "#E4EEF8",
-    "text": "#EDF1F5",
-    "playEffect": "pulse"
+    "card": "#E0120E0A",
+    "cardStroke": "#4DC0A070",
+    "cell": "#2A2118",
+    "accent": "#D4B27A",
+    "accentDark": "#B48A4A",
+    "primaryFill": "#2E2214",
+    "playGlow": "#E0A84E",
+    "playParticles": "#FFE9C2",
+    "text": "#F3EBDD",
+    "muted": "#A39683",
+    "error": "#FF8C7A",
+    "good": "#9FD59A",
+    "titleFont": "serif-bold",
+    "backgroundImage": "launcher_backdrop",
+    "backgroundShade": "#8C080503",
+    "playEffect": "sparkle"
   },
   "distributions": [
     {
