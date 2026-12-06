@@ -119,6 +119,16 @@
       "exe": false,
       "path": "bin\\scripts\\Script_Game.dll",
       "rebased_sha256": "c7714be67ec550dc541b8936cc2248032a5a1afcac24c7e3e803dcfc73abbcbf"
+    },
+    {
+      "name": "binkw64",
+      "file": "binkw64.dll",
+      "sha256": "42fa2fa563b102dbabd82e52e77617048444fe4e9c3b51789f9d615f72b9aa24",
+      "base": "0x200000000",
+      "hle_base": "0xe5ef0000",
+      "exe": false,
+      "path": "bin\\binkw64.dll",
+      "rebased_sha256": "4f082bd314f559aab798e923a583deb5ec5ba8501c6097017787dedfbe1cabc0"
     }
   ]
 }

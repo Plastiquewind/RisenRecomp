@@ -40,6 +40,7 @@ MODULES = [
     ("importer", "Importer.dll", 0x1D0000000, False),
     ("music", "Music.dll", 0x1E0000000, False),
     ("script-game", "Script_Game.dll", 0x1F0000000, False),     # bin\scripts\, loaded by the game with LoadLibrary
+    ("binkw64", "binkw64.dll", 0x200000000, False),             # the Bink movie decoder the engine imports
 ]
 SUBDIRS = {"script-game": "scripts"}
 
