@@ -146,6 +146,18 @@ static void k_GetModuleFileNameW(CPU *c) {
     if (copy < n) { set_error_m(122); }             /* ERROR_INSUFFICIENT_BUFFER, buffer truncated */
     c->rax = copy;
 }
+static void k_GetModuleFileNameA(CPU *c) {
+    module_t *m = A0(c) ? by_handle(A0(c)) : (g_exe >= 0 ? &g_mod[g_exe] : NULL);
+    uint64_t buf = A1(c), cap = (uint32_t)A2(c);
+    if (!m || !cap) { set_error_m(m ? 122 : 6); c->rax = 0; return; }
+    size_t n = strlen(m->path), copy = n < cap ? n : cap - 1;
+    char *w = (char *)void_guest64_mapped(buf, copy + 1);
+    if (!w) { set_error_m(ERROR_INVALID_PARAMETER_); c->rax = 0; return; }
+    memcpy(w, m->path, copy);
+    w[copy] = 0;
+    if (copy < n) { set_error_m(122); }
+    c->rax = copy;
+}
 static void k_GetProcAddress(CPU *c) {
     module_t *m = by_handle(A0(c));
     if (!m) { set_error_m(6); c->rax = 0; return; }   /* ERROR_INVALID_HANDLE */
@@ -181,7 +193,7 @@ static void k_RtlPcToFileHeader(CPU *c) {
 void void_modules64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
         {"GetModuleHandleW", k_GetModuleHandleW}, {"GetModuleHandleA", k_GetModuleHandleA},
-        {"GetModuleHandleExW", k_GetModuleHandleExW}, {"GetModuleFileNameW", k_GetModuleFileNameW},
+        {"GetModuleHandleExW", k_GetModuleHandleExW}, {"GetModuleFileNameW", k_GetModuleFileNameW}, {"GetModuleFileNameA", k_GetModuleFileNameA},
         {"GetProcAddress", k_GetProcAddress}, {"LoadLibraryExW", k_LoadLibraryExW}, {"LoadLibraryA", k_LoadLibraryA}, {"LoadLibraryExA", k_LoadLibraryA}, {"FreeLibrary", k_FreeLibrary},
         {"RtlPcToFileHeader", k_RtlPcToFileHeader},
     };

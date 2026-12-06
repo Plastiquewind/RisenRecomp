@@ -12,7 +12,7 @@ extern uint64_t void_dxvk64_wrap_native(unsigned kind, void *native);
 extern void *void_dxvk64_guest_memory(uint64_t va, uint64_t bytes, int write);
 extern uint64_t void_dxvk64_guest_alloc(uint64_t bytes);
 
-enum { K_D3D = 1, K_DEVICE = 2, K_VB = 10, K_IB = 11, K_TEX = 5, K_CUBE = 6, K_SURFACE = 9, K_QUERY = 16 };
+enum { K_D3D = 1, K_DEVICE = 2, K_VB = 10, K_IB = 11, K_TEX = 5, K_CUBE = 6, K_SURFACE = 9, K_QUERY = 16, K_SWAP = 17 };
 
 typedef struct null_obj {
     int refs;
@@ -21,7 +21,7 @@ typedef struct null_obj {
     uint64_t mem;                  /* guest scratch: a buffer's contents, a texture's locked bytes */
 } null_obj;
 
-static null_obj *g_d3d, *g_device, *g_backbuffer, *g_depth;
+static null_obj *g_d3d, *g_device, *g_backbuffer, *g_depth, *g_swap;
 static unsigned long long g_calls, g_draws;
 
 static null_obj *new_obj(unsigned kind) {
@@ -133,6 +133,16 @@ uint64_t void_dxvk64_native_call(unsigned kind, void *native, unsigned slot, con
         }
         return 0;
     }
+    if (kind == K_SWAP) {
+        if (!strcmp(name, "GetBackBuffer")) { nul_put64(a[2], g_backbuffer ? give(K_SURFACE, g_backbuffer) : 0); return 0; }   /* index, type, out */
+        if (!strcmp(name, "GetDevice")) { nul_put64(a[0], g_device ? give(K_DEVICE, g_device) : 0); return 0; }
+        if (!strcmp(name, "GetPresentParameters")) {
+            uint32_t *p = (uint32_t *)void_guest64_mapped(a[0], 64);
+            if (p) { memset(p, 0, 64); p[0] = g_backbuffer ? g_backbuffer->width : 1280; p[1] = g_backbuffer ? g_backbuffer->height : 720; p[2] = 22; p[3] = 1; }
+            return 0;
+        }
+        return 0;
+    }
     if (kind == K_DEVICE) {
         if (!strcmp(name, "GetDeviceCaps")) { fill_caps(a[0]); return 0; }
         if (!strcmp(name, "GetDisplayMode")) {
@@ -141,6 +151,11 @@ uint64_t void_dxvk64_native_call(unsigned kind, void *native, unsigned slot, con
             return 0;
         }
         if (!strcmp(name, "GetDirect3D")) { nul_put64(a[0], g_d3d ? give(K_D3D, g_d3d) : 0); return 0; }
+        if (!strcmp(name, "GetSwapChain")) {                           /* iSwapChain, ppSwapChain: the implicit chain */
+            if (!g_swap) { g_swap = new_obj(K_SWAP); g_swap->refs = 0; }
+            nul_put64(a[1], give(K_SWAP, g_swap));
+            return 0;
+        }
         if (!strcmp(name, "GetBackBuffer")) { nul_put64(a[3], g_backbuffer ? give(K_SURFACE, g_backbuffer) : 0); return 0; }
         if (!strcmp(name, "GetRenderTarget")) { nul_put64(a[1], g_backbuffer ? give(K_SURFACE, g_backbuffer) : 0); return 0; }
         if (!strcmp(name, "GetDepthStencilSurface")) { nul_put64(a[0], g_depth ? give(K_SURFACE, g_depth) : 0); return 0; }
@@ -154,6 +169,14 @@ uint64_t void_dxvk64_native_call(unsigned kind, void *native, unsigned slot, con
             static unsigned frames;
             if (!(frames++ % 60)) fprintf(stderr, "[d3d9-null] Present #%u (%llu draws, %llu calls)\n", frames, g_draws, g_calls);
         }
+    }
+    if (!strcmp(name, "GetSurfaceLevel") || !strcmp(name, "GetCubeMapSurface")) {      /* a level of a texture: its own surface */
+        int cube = name[3] == 'C';
+        uint32_t level = (uint32_t)a[cube ? 1 : 0];
+        null_obj *s = new_obj(K_SURFACE);
+        s->width = o->width >> level ? o->width >> level : 1; s->height = o->height >> level ? o->height >> level : 1;
+        nul_put64(a[cube ? 2 : 1], void_dxvk64_wrap_native(K_SURFACE, s));
+        return 0;
     }
     if (m->out_arg >= 0 && strncmp(name, "Get", 3) != 0) {            /* a method that creates an object */
         null_obj *n = new_obj((unsigned)m->out_kind);
