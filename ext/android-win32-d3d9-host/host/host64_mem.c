@@ -176,6 +176,16 @@ int void_vm64_free(uint64_t va) {
     return 0;
 }
 
+int void_vm64_region(uint64_t va, uint64_t *base, uint64_t *size) {
+    size_t i = first_at_or_after(va);
+    if (i < g_nregions && g_regions[i].base == va) { *base = va; *size = g_regions[i].size; return 0; }
+    if (i == 0) return -1;
+    i--;
+    if (va >= g_regions[i].base + g_regions[i].size) return -1;
+    *base = g_regions[i].base; *size = g_regions[i].size;
+    return 0;
+}
+
 uint64_t void_vm64_size(uint64_t va) {
     size_t i = first_at_or_after(va);
     return i < g_nregions && g_regions[i].base == va ? g_regions[i].size : 0;

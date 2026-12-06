@@ -38,6 +38,7 @@ static void k_GetCurrentProcessId(CPU *c) { c->rax = rd_gs32(TEB64_PID); }
 static void k_GetCurrentProcess(CPU *c) { c->rax = (uint64_t)-1; }
 static void k_GetCurrentThread(CPU *c) { c->rax = (uint64_t)-2; }
 static void k_IsDebuggerPresent(CPU *c) { c->rax = 0; }
+static void k_HeapSetInformation(CPU *c) { c->rax = 1; }  /* low-fragmentation and termination flags are accepted */
 static void k_SetUnhandledExceptionFilter(CPU *c) { c->rax = 0; }
 static void k_Identity(CPU *c) { c->rax = A0(c); }                 /* EncodePointer, DecodePointer */
 
@@ -207,6 +208,92 @@ static void k_InitializeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); i
 static void k_WakeConditionVariable(CPU *c) { (void)c; }          /* nobody can be waiting */
 static void k_SleepConditionVariable(CPU *c) { (void)c; void_host64_fatal("SleepConditionVariable would block (threads are not implemented yet)"); }
 
+/* ---- virtual memory over the arena ----
+ * A reservation is committed in full (the pages cost nothing until touched); address-space reservations inside an
+ * existing allocation, commits, decommits, protection changes and queries work on page ranges of it. */
+#define MEM_COMMIT 0x1000u
+#define MEM_RESERVE 0x2000u
+#define MEM_DECOMMIT 0x4000u
+#define MEM_RELEASE 0x8000u
+#define ERROR_INVALID_ADDRESS 487
+static int prot_from_win(uint32_t p) {
+    switch (p & 0xFF) {
+    case 0x01: return VOID64_PROT_NONE;
+    case 0x02: return VOID64_PROT_READ;
+    case 0x04: case 0x08: return VOID64_PROT_READ | VOID64_PROT_WRITE;
+    case 0x10: return VOID64_PROT_READ | VOID64_PROT_EXEC;
+    case 0x20: return VOID64_PROT_READ | VOID64_PROT_EXEC;
+    case 0x40: return VOID64_PROT_READ | VOID64_PROT_WRITE | VOID64_PROT_EXEC;
+    default: return -1;
+    }
+}
+#define PAGEDN(x) ((x) & ~(VOID64_PAGE - 1))
+#define PAGEUP(x) (((x) + VOID64_PAGE - 1) & ~(VOID64_PAGE - 1))
+static void k_VirtualAlloc(CPU *c) {
+    uint64_t addr = A0(c), size = A1(c);
+    uint32_t type = (uint32_t)A2(c), prot = (uint32_t)A3(c);
+    int p = prot_from_win(prot);
+    if (!size || p < 0 || !(type & (MEM_COMMIT | MEM_RESERVE))) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    if (!addr) {
+        uint64_t va = void_vm64_alloc(size, 0x10000, (type & MEM_COMMIT) ? p : (VOID64_PROT_READ | VOID64_PROT_WRITE));
+        if (!va) set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        c->rax = va;
+        return;
+    }
+    uint64_t base, rsize, lo = PAGEDN(addr), hi = PAGEUP(addr + size);
+    if (void_vm64_region(addr, &base, &rsize) || hi > base + rsize) { set_last_error(ERROR_INVALID_ADDRESS); c->rax = 0; return; }
+    if (type & MEM_COMMIT) {                        /* already committed by the reservation: only the protection changes */
+        if (void_vm64_protect(lo, hi - lo, p)) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    }
+    c->rax = lo;
+}
+static void k_VirtualFree(CPU *c) {
+    uint64_t addr = A0(c), size = A1(c), base, rsize;
+    uint32_t type = (uint32_t)A2(c);
+    if (void_vm64_region(addr, &base, &rsize)) { set_last_error(ERROR_INVALID_ADDRESS); c->rax = 0; return; }
+    if (type & MEM_RELEASE) {
+        if (size || addr != base || void_vm64_free(base)) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+        c->rax = 1;
+        return;
+    }
+    if (type & MEM_DECOMMIT) {                      /* the pages stay reserved but lose their contents and access */
+        uint64_t lo = PAGEDN(addr), hi = size ? PAGEUP(addr + size) : base + rsize;
+        if (!size) lo = base;
+        if (hi > base + rsize || void_vm64_decommit(lo, hi - lo)) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+        c->rax = 1;
+        return;
+    }
+    set_last_error(ERROR_INVALID_PARAMETER);
+    c->rax = 0;
+}
+static void k_VirtualProtect(CPU *c) {
+    uint64_t addr = A0(c), size = A1(c);
+    int p = prot_from_win((uint32_t)A2(c));
+    uint32_t *old = (uint32_t *)gp(A3(c), 4);
+    if (!size || p < 0 || !old) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    uint64_t lo = PAGEDN(addr), hi = PAGEUP(addr + size);
+    if (!gp(lo, hi - lo)) { set_last_error(ERROR_INVALID_ADDRESS); c->rax = 0; return; }
+    *old = 0x04;                                    /* the host does not track the previous protection per page */
+    c->rax = void_vm64_protect(lo, hi - lo, p) ? 0 : 1;
+    if (!c->rax) set_last_error(ERROR_INVALID_PARAMETER);
+}
+static void k_VirtualQuery(CPU *c) {
+    uint64_t addr = A0(c);
+    uint8_t *mbi = (uint8_t *)gp(A1(c), 48);
+    if (!mbi || A2(c) < 48) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    memset(mbi, 0, 48);
+    uint64_t page = PAGEDN(addr), base = page, size = VOID64_PAGE;
+    uint32_t state = 0x10000, prot = 0x01, type = 0;            /* MEM_FREE, PAGE_NOACCESS */
+    uint64_t rb, rs;
+    if (void_vm64_region(addr, &rb, &rs)) { if (gp(page, 1)) { state = MEM_COMMIT; prot = 0x04; type = 0x1000000; } }
+    else { base = rb; size = rb + rs - page; base = page; state = MEM_COMMIT; prot = 0x04; type = 0x20000; }
+    uint64_t alloc_base = (state == 0x10000) ? 0 : (void_vm64_region(addr, &rb, &rs) ? page : rb);
+    uint32_t alloc_prot = state == 0x10000 ? 0 : 0x04;
+    memcpy(mbi, &base, 8); memcpy(mbi + 8, &alloc_base, 8); memcpy(mbi + 16, &alloc_prot, 4);
+    memcpy(mbi + 24, &size, 8); memcpy(mbi + 32, &state, 4); memcpy(mbi + 36, &prot, 4); memcpy(mbi + 40, &type, 4);
+    c->rax = 48;
+}
+
 /* ---- time ---- */
 static uint64_t qpc(void) {
 #ifdef _WIN32
@@ -245,6 +332,60 @@ static void k_GetSystemTimeAsFileTime(CPU *c) {
     *p = 116444736000000000ull + (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100;
 #endif
 }
+
+/* ---- system information, sleeping, singly linked lists, debug output ---- */
+static void k_SetCriticalSectionSpinCount(CPU *c) { c->rax = 0; }           /* the previous spin count */
+static void k_GetSystemInfo(CPU *c) {
+    uint8_t *p = (uint8_t *)gp(A0(c), 48);
+    if (!p) return;
+    memset(p, 0, 48);
+    uint16_t arch = 9;                             /* PROCESSOR_ARCHITECTURE_AMD64 */
+    uint32_t page = 4096, ptype = 8664, gran = 0x10000, ncpu = 4;
+    uint64_t lo = 0x10000, hi = 0x7FFFFFFEFFFFull, mask = 0xF;
+    uint16_t level = 6, rev = 0x2A07;
+    memcpy(p, &arch, 2); memcpy(p + 4, &page, 4); memcpy(p + 8, &lo, 8); memcpy(p + 16, &hi, 8);
+    memcpy(p + 24, &mask, 8); memcpy(p + 32, &ncpu, 4); memcpy(p + 36, &ptype, 4); memcpy(p + 40, &gran, 4);
+    memcpy(p + 44, &level, 2); memcpy(p + 46, &rev, 2);
+}
+static uint64_t tick_ms(void) { return qpc() / (qpf() / 1000); }
+static void k_Sleep(CPU *c) {
+    (void)c;                                       /* one guest thread: nothing else could run, so time just passes */
+}
+static void k_GetTickCount(CPU *c) { c->rax = (uint32_t)tick_ms(); }
+static void k_GetTickCount64(CPU *c) { c->rax = tick_ms(); }
+static void k_OutputDebugStringA(CPU *c) {
+    char buf[512];
+    for (size_t i = 0; i + 1 < sizeof buf; i++) {
+        const char *p = (const char *)gp(A0(c) + i, 1);
+        if (!p) { buf[i] = 0; break; }
+        buf[i] = *p;
+        if (!*p) break;
+        if (i + 2 == sizeof buf) buf[i + 1] = 0;
+    }
+    fprintf(stderr, "[debug] %s", buf);
+}
+static void k_DisableThreadLibraryCalls(CPU *c) { c->rax = 1; }
+/* SLIST_HEADER (16 bytes): the first word is the top entry's address, the second the depth. Entries link through
+ * their first word. Without threads no ABA counter is needed. */
+static void k_InterlockedPushEntrySList(CPU *c) {
+    uint64_t *h = (uint64_t *)gp(A0(c), 16), *e = (uint64_t *)gp(A1(c), 8);
+    if (!h || !e) { c->rax = 0; return; }
+    c->rax = h[0];
+    *e = h[0]; h[0] = A1(c); h[1]++;
+}
+static void k_InterlockedPopEntrySList(CPU *c) {
+    uint64_t *h = (uint64_t *)gp(A0(c), 16);
+    if (!h || !h[0]) { c->rax = 0; return; }
+    uint64_t top = h[0], *e = (uint64_t *)gp(top, 8);
+    h[0] = e ? *e : 0; if (h[1]) h[1]--;
+    c->rax = top;
+}
+static void k_InterlockedFlushSList(CPU *c) {
+    uint64_t *h = (uint64_t *)gp(A0(c), 16);
+    if (!h) { c->rax = 0; return; }
+    c->rax = h[0]; h[0] = 0; h[1] = 0;
+}
+static void k_QueryDepthSList(CPU *c) { uint64_t *h = (uint64_t *)gp(A0(c), 16); c->rax = h ? (uint16_t)h[1] : 0; }
 
 /* ---- C runtime start-up queries ---- */
 static void k_IsProcessorFeaturePresent(CPU *c) {
@@ -308,7 +449,7 @@ static const struct { const char *name; void_shim64_fn fn; } k32[] = {
     {"GetLastError", k_GetLastError}, {"SetLastError", k_SetLastError},
     {"GetCurrentThreadId", k_GetCurrentThreadId}, {"GetCurrentProcessId", k_GetCurrentProcessId},
     {"GetCurrentProcess", k_GetCurrentProcess}, {"GetCurrentThread", k_GetCurrentThread},
-    {"IsDebuggerPresent", k_IsDebuggerPresent}, {"SetUnhandledExceptionFilter", k_SetUnhandledExceptionFilter},
+    {"IsDebuggerPresent", k_IsDebuggerPresent}, {"HeapSetInformation", k_HeapSetInformation}, {"SetUnhandledExceptionFilter", k_SetUnhandledExceptionFilter},
     {"EncodePointer", k_Identity}, {"DecodePointer", k_Identity},
     {"TlsAlloc", k_TlsAlloc}, {"TlsFree", k_TlsFree}, {"TlsGetValue", k_TlsGetValue}, {"TlsSetValue", k_TlsSetValue},
     {"InitializeCriticalSectionEx", k_InitializeCriticalSection}, {"InitializeCriticalSectionAndSpinCount", k_InitializeCriticalSection},
@@ -323,6 +464,13 @@ static const struct { const char *name; void_shim64_fn fn; } k32[] = {
     {"InitializeConditionVariable", k_InitializeConditionVariable}, {"WakeConditionVariable", k_WakeConditionVariable},
     {"WakeAllConditionVariable", k_WakeConditionVariable}, {"SleepConditionVariableCS", k_SleepConditionVariable},
     {"SleepConditionVariableSRW", k_SleepConditionVariable},
+    {"SetCriticalSectionSpinCount", k_SetCriticalSectionSpinCount}, {"GetSystemInfo", k_GetSystemInfo},
+    {"Sleep", k_Sleep}, {"GetTickCount", k_GetTickCount}, {"GetTickCount64", k_GetTickCount64},
+    {"OutputDebugStringA", k_OutputDebugStringA}, {"DisableThreadLibraryCalls", k_DisableThreadLibraryCalls},
+    {"InterlockedPushEntrySList", k_InterlockedPushEntrySList}, {"InterlockedPopEntrySList", k_InterlockedPopEntrySList},
+    {"InterlockedFlushSList", k_InterlockedFlushSList}, {"QueryDepthSList", k_QueryDepthSList},
+    {"VirtualAlloc", k_VirtualAlloc}, {"VirtualFree", k_VirtualFree}, {"VirtualProtect", k_VirtualProtect},
+    {"VirtualQuery", k_VirtualQuery},
     {"GetProcessHeap", k_GetProcessHeap}, {"HeapCreate", k_HeapCreate}, {"HeapDestroy", k_HeapDestroy},
     {"HeapAlloc", k_HeapAlloc}, {"HeapFree", k_HeapFree}, {"HeapSize", k_HeapSize}, {"HeapReAlloc", k_HeapReAlloc},
     {"QueryPerformanceCounter", k_QueryPerformanceCounter}, {"QueryPerformanceFrequency", k_QueryPerformanceFrequency},

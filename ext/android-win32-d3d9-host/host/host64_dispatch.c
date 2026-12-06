@@ -101,7 +101,7 @@ int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t bas
     return missing;
 }
 
-#define DYN_BASE  0xE5E50000ull
+#define DYN_BASE  0xE7000000ull
 #define DYN_COUNT 4096
 static void_import64_t g_dynimp[DYN_COUNT];
 static uint32_t g_ndyn;

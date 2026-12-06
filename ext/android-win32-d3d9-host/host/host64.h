@@ -48,6 +48,8 @@ void void_vm64_set_arena(uint64_t lo, uint64_t hi);
 uint64_t void_vm64_alloc(uint64_t size, uint64_t align, int prot);
 /* Release an allocation made by void_vm64_alloc, by its base. Returns 0, or -1 if `va` is not a base. */
 int void_vm64_free(uint64_t va);
+/* The arena allocation that contains `va`: its base and size. 0 on success, -1 when `va` is in none. */
+int void_vm64_region(uint64_t va, uint64_t *base, uint64_t *size);
 /* Size of the allocation whose base is `va`, or 0. */
 uint64_t void_vm64_size(uint64_t va);
 
