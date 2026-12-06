@@ -157,6 +157,13 @@ def main():
     if args.host64:
         dxvk_out = port.NATIVE / "build/dxvk"
         runtime = {name: dxvk_out / name for name in ("libdxvk_d3d9.so", "libc++_shared.so")}
+        # The Turnip driver and its loader (tools/build_turnip.py; a build from another port's checkout works too):
+        # the Adreno 6xx system drivers are Vulkan 1.1 and DXVK needs 1.3.
+        turnip_dir = Path(os.environ.get("PORT_TURNIP_RUNTIME") or port.NATIVE / "build/turnip-runtime/runtime")
+        for name in ("libadrenotools.so", "libport_turnip.so", "libhook_impl.so", "libmain_hook.so",
+                     "libfile_redirect_hook.so", "libgsl_alloc_hook.so"):
+            if (turnip_dir / name).is_file():
+                runtime[name] = turnip_dir / name
         for path in runtime.values():
             if not path.is_file():
                 parser.error(f"missing {path}: python ext/android-port-native-libs/tools/build_dxvk.py")
