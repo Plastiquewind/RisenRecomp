@@ -1,0 +1,133 @@
+"""Builds lib<library>.so for a 64-bit game: the lifted modules of generated/modules64.inc and the 64-bit host
+(android-win32-d3d9-host/host/host64_android.c, one translation unit) for AArch64, linked with the native Direct3D
+bridge (libport_dxvk.a) and the shader compiler (vkd3d). Needs the native libraries first:
+
+    python ext/android-port-native-libs/tools/fetch_sources.py --only dxvk --only host-tools
+    python ext/android-port-native-libs/tools/build_dxvk.py
+    python ext/android-port-native-libs/tools/build_vkd3d.py
+
+The lifted sources are the bulk of the work (every file compiles apart, objects are cached by their inputs): -O1 by
+default, since -O2 of a few gigabytes of C is hours; --opt 2 when the build time is worth it.
+
+    python ext/android-port-build/tools/build_android64.py [--opt N] [--jobs N] [--output PATH]
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import port
+
+ROOT = port.GAME
+HOST = port.HOST
+NATIVE = port.NATIVE
+CPU64 = port.LIFTER / "reference/pcrecomp/runtime/recomp64_cpu"
+TARGET = "--target=aarch64-linux-android29"
+
+
+def module_ids(generated):
+    """(id, folder) of every MODULE64 line of generated/modules64.inc; the folder is the id with '-' for '_' as lifted."""
+    ids = re.findall(r"^MODULE64\((\w+),", (generated / "modules64.inc").read_text(encoding="utf-8"), re.M)
+    folders = {p.name.replace("-", "_"): p for p in generated.iterdir() if p.is_dir()}
+    return [(i, folders[i]) for i in ids]
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--generated", type=Path, default=ROOT / "generated")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/android" / port.LIBRARY_FILE)
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--opt", type=int, default=1, choices=(0, 1, 2), help="optimisation level of the lifted code")
+    args = parser.parse_args()
+
+    ndk = port.android_ndk()
+    bin_dir = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
+    clang = bin_dir / "clang.exe"
+    if not clang.is_file():
+        parser.error(f"NDK compiler not found: {clang}")
+    for needed in (NATIVE / "build/dxvk/libport_dxvk.a", NATIVE / "build/vkd3d/libvkd3d_shader.a"):
+        if not needed.is_file():
+            parser.error(f"missing {needed}: build the native libraries first (see --help)")
+    generated = args.generated.resolve()
+    compiler = subprocess.check_output([str(clang), "--version"], text=True)
+    out = args.output.resolve()
+    obj_root = out.parent / "obj64"
+    obj_root.mkdir(parents=True, exist_ok=True)
+
+    # ARMv8.2: the LSE atomics inline, as the 32-bit build (every 64-bit Android SoC since 2018).
+    common = [TARGET, "-march=armv8.2-a", f"-O{args.opt}", "-fno-strict-aliasing", "-fwrapv", "-fvisibility=hidden",
+              "-fPIC", "-ffp-contract=off", "-fno-math-errno", "-g0", "-std=gnu11", "-DRECOMP_TLS=_Thread_local",
+              "-I" + str(CPU64)]
+    tasks = []   # (source, flags)
+    for ident, folder in module_ids(generated):
+        flags = common + ["-w", "-I" + str(folder)]
+        renames = [f"-Drecomp_dispatch_table={ident}_dispatch_table", f"-Drecomp_dispatch_count={ident}_dispatch_count",
+                   f"-Drecomp_imports={ident}_imports"]
+        for source in sorted(folder.glob("recomp_funcs_*.c")):
+            tasks.append((source, flags))
+        for name in ("recomp_dispatch.c", "recomp_imports.c"):
+            tasks.append((folder / name, flags + renames))
+    host_flags = common + ["-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-DPORT_ANDROID_APP",
+                           "-I" + str(HOST / "host"), "-I" + str(ROOT / "android/game"), "-I" + str(generated),
+                           "-I" + str(NATIVE / "build/dxvk")]
+    tasks.append((HOST / "host/host64_android.c", host_flags))
+    tasks.append((HOST / "host/hlsl_vkd3d.c", host_flags + ["-I" + str(NATIVE / "reference/vkd3d/include"),
+                                                           "-I" + str(HOST / "runtime")]))
+
+    host_inputs = b"".join(p.read_bytes() for p in sorted((HOST / "host").glob("host64*.[ch]")) +
+                           sorted((HOST / "host").glob("guest_*.h")) + sorted((ROOT / "android/game").glob("*.h")) +
+                           [generated / "modules64.inc", NATIVE / "build/dxvk/guest_slots64.inc"])
+
+    def compile_one(task):
+        source, flags = task
+        obj = obj_root / (sha(str(source).encode())[:8] + "_" + source.stem + ".o")
+        stamp = obj.with_suffix(".key")
+        key = sha(compiler.encode() + source.read_bytes() + repr(flags).encode() +
+                  (host_inputs if source.parent == HOST / "host" else b""))
+        if stamp.is_file() and obj.is_file() and stamp.read_text() == key:
+            return obj, True
+        result = subprocess.run([str(clang), *flags, "-c", str(source), "-o", str(obj)], cwd=ROOT, text=True,
+                                capture_output=True)
+        if result.returncode:
+            raise RuntimeError(f"compile failed: {source}\n{result.stdout}{result.stderr}")
+        if result.stderr:
+            print(result.stderr.rstrip(), flush=True)
+        stamp.write_text(key)
+        return obj, False
+
+    objects, cached = [], 0
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [pool.submit(compile_one, task) for task in tasks]
+        for index, future in enumerate(as_completed(futures), 1):
+            try:
+                obj, reused = future.result()
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
+            objects.append(obj)
+            cached += reused
+            if index % 25 == 0 or index == len(tasks):
+                print(f"compiled {index}/{len(tasks)} ({cached} cached)", flush=True)
+
+    response = obj_root / "link.rsp"
+    response.write_text("\n".join('"' + p.as_posix() + '"' for p in sorted(objects)))
+    libcxx = ndk / "toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+    subprocess.run([str(clang), TARGET, "-shared", "-Wl,-z,defs", "-Wl,-z,max-page-size=16384", "@" + str(response),
+                    "-o", str(out), "-lm", "-ldl", "-llog", "-landroid",
+                    str(NATIVE / "build/dxvk/libport_dxvk.a"), str(NATIVE / "build/vkd3d/libvkd3d_shader.a"),
+                    "-Wl,--exclude-libs,libvkd3d_shader.a", str(libcxx)], cwd=ROOT, check=True)
+    print(f"built {out} ({out.stat().st_size} bytes) from {len(tasks)} sources, {cached} cached")
+
+
+if __name__ == "__main__":
+    main()
