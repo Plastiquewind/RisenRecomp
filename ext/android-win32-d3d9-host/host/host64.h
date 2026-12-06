@@ -115,6 +115,8 @@ uint64_t void_call_guest64(CPU *c, uint64_t va, const uint64_t *args, int nargs,
 /* What the dispatcher and recomp_todo end in. The default logs to stderr and aborts; a test installs a handler
  * that longjmps. */
 void void_host64_set_fatal(void (*fn)(const char *msg));
+/* Stop through the installed handler (shims use it for states the host cannot continue from). */
+void void_host64_fatal(const char *msg);
 
 /* ---- PE32+ loader (host64_pe.c) ------------------------------------------------------------------------- */
 
@@ -149,6 +151,26 @@ void void_kernel32_64_register(void);
 /* The command line GetCommandLineA/W return, and what ExitProcess / TerminateProcess do (default: exit). */
 void void_process64_set_command_line(const char *line);
 void void_process64_set_exit(void (*fn)(uint32_t code));
+
+/* Called before every import is entered (shim, lifted export or missing), with its DLL and name. For tracing. */
+void void_host64_set_trace(void (*fn)(const char *dll, const char *name));
+
+/* True when some registered shim belongs to DLL `name` (lowercase). */
+int void_shim64_has_dll(const char *name);
+
+/* ---- module list (host64_modules.c) ----------------------------------------------------------------------- */
+
+struct void_pe64;
+/* Record a mapped image under its file name (what other images import it by). Returns its index, -1 when full. */
+int void_modules64_add(const char *file_name, const char *path, const struct void_pe64 *pe, int is_exe);
+/* Register GetModuleHandle*, GetProcAddress, LoadLibraryExW and friends. */
+void void_modules64_register(void);
+/* Export of a mapped module by DLL and name; pass to void_hle64_set_resolver. */
+uint64_t void_modules64_resolve(const char *dll, const char *name);
+
+/* A callable sentinel for (dll, name), for GetProcAddress: the shim, a lifted export, or a stub that stops naming
+ * the import when called. The same pair always gives the same address. 0 when the table is full. */
+uint64_t void_hle64_dynamic(const char *dll, const char *name);
 
 /* Resolve an import that no shim answers to the export of a lifted module (cross-module call). Returns the guest
  * address, or 0. Set before void_hle64_bind. */

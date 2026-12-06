@@ -96,6 +96,86 @@ static void k_HeapReAlloc(CPU *c) {
     c->rax = p;
 }
 
+/* ---- critical sections and fibre-local storage ----
+ * CRITICAL_SECTION (40 bytes): LockCount +8 (-1 free), RecursionCount +12, OwningThread +16. The host has one guest
+ * thread running at a time so far, so there is nothing to block on: a section records its owner and depth, and
+ * Enter on a section owned by another thread is reported instead of deadlocking silently. */
+static void k_InitializeCriticalSection(CPU *c) {
+    uint8_t *p = (uint8_t *)gp(A0(c), 40);
+    if (!p) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    memset(p, 0, 40);
+    int32_t m1 = -1;
+    memcpy(p + 8, &m1, 4);
+    c->rax = 1;
+}
+static void k_EnterCriticalSection(CPU *c) {
+    uint8_t *p = (uint8_t *)gp(A0(c), 40);
+    if (!p) return;
+    int32_t lock, rec; uint64_t owner, me = rd_gs32(TEB64_TID);
+    memcpy(&lock, p + 8, 4); memcpy(&rec, p + 12, 4); memcpy(&owner, p + 16, 8);
+    if (rec > 0 && owner != me) { char m[96]; snprintf(m, sizeof m, "critical section %llx is owned by another thread", (unsigned long long)A0(c)); void_host64_fatal(m); }
+    lock++; rec++; owner = me;
+    memcpy(p + 8, &lock, 4); memcpy(p + 12, &rec, 4); memcpy(p + 16, &owner, 8);
+}
+static void k_LeaveCriticalSection(CPU *c) {
+    uint8_t *p = (uint8_t *)gp(A0(c), 40);
+    if (!p) return;
+    int32_t lock, rec; uint64_t owner = 0;
+    memcpy(&lock, p + 8, 4); memcpy(&rec, p + 12, 4);
+    if (rec <= 0) return;
+    lock--; rec--;
+    memcpy(p + 8, &lock, 4); memcpy(p + 12, &rec, 4);
+    if (!rec) memcpy(p + 16, &owner, 8);
+}
+static void k_TryEnterCriticalSection(CPU *c) { k_EnterCriticalSection(c); c->rax = 1; }
+static void k_DeleteCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p) memset(p, 0, 40); }
+
+#define FLS_SLOTS 128
+#define TEB64_FLS_DATA 0x17C8
+static uint64_t g_fls_used[2];
+static uint64_t g_fls_callback[FLS_SLOTS];
+static uint64_t fls_block(void) {                /* this thread's 128 slots, allocated when first needed */
+    uint64_t b = rd_gs64(TEB64_FLS_DATA);
+    if (!b) { b = void_heap64_alloc(8 * FLS_SLOTS, 1); wr_gs64(TEB64_FLS_DATA, b); }
+    return b;
+}
+static void k_FlsAlloc(CPU *c) {
+    for (unsigned i = 0; i < FLS_SLOTS; i++)
+        if (!(g_fls_used[i >> 6] & (1ull << (i & 63)))) {
+            g_fls_used[i >> 6] |= 1ull << (i & 63);
+            g_fls_callback[i] = A0(c);
+            uint64_t b = fls_block();
+            if (b) memset(gp(b + 8 * i, 8), 0, 8);
+            set_last_error(0);
+            c->rax = i;
+            return;
+        }
+    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    c->rax = 0xFFFFFFFFu;                         /* FLS_OUT_OF_INDEXES */
+}
+static int fls_ok(uint32_t i) { return i < FLS_SLOTS && (g_fls_used[i >> 6] & (1ull << (i & 63))); }
+static void k_FlsFree(CPU *c) {
+    uint32_t i = (uint32_t)A0(c);
+    if (!fls_ok(i)) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    g_fls_used[i >> 6] &= ~(1ull << (i & 63));
+    c->rax = 1;
+}
+static void k_FlsGetValue(CPU *c) {
+    uint32_t i = (uint32_t)A0(c);
+    if (!fls_ok(i)) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    uint64_t b = fls_block(), *p = b ? (uint64_t *)gp(b + 8 * i, 8) : NULL;
+    c->rax = p ? *p : 0;
+    set_last_error(0);
+}
+static void k_FlsSetValue(CPU *c) {
+    uint32_t i = (uint32_t)A0(c);
+    if (!fls_ok(i)) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
+    uint64_t b = fls_block(), *p = b ? (uint64_t *)gp(b + 8 * i, 8) : NULL;
+    if (!p) { set_last_error(ERROR_NOT_ENOUGH_MEMORY); c->rax = 0; return; }
+    *p = A1(c);
+    c->rax = 1;
+}
+
 /* ---- time ---- */
 static uint64_t qpc(void) {
 #ifdef _WIN32
@@ -200,6 +280,11 @@ static const struct { const char *name; void_shim64_fn fn; } k32[] = {
     {"IsDebuggerPresent", k_IsDebuggerPresent}, {"SetUnhandledExceptionFilter", k_SetUnhandledExceptionFilter},
     {"EncodePointer", k_Identity}, {"DecodePointer", k_Identity},
     {"TlsAlloc", k_TlsAlloc}, {"TlsFree", k_TlsFree}, {"TlsGetValue", k_TlsGetValue}, {"TlsSetValue", k_TlsSetValue},
+    {"InitializeCriticalSectionEx", k_InitializeCriticalSection}, {"InitializeCriticalSectionAndSpinCount", k_InitializeCriticalSection},
+    {"InitializeCriticalSection", k_InitializeCriticalSection}, {"EnterCriticalSection", k_EnterCriticalSection},
+    {"LeaveCriticalSection", k_LeaveCriticalSection}, {"TryEnterCriticalSection", k_TryEnterCriticalSection},
+    {"DeleteCriticalSection", k_DeleteCriticalSection},
+    {"FlsAlloc", k_FlsAlloc}, {"FlsFree", k_FlsFree}, {"FlsGetValue", k_FlsGetValue}, {"FlsSetValue", k_FlsSetValue},
     {"GetProcessHeap", k_GetProcessHeap}, {"HeapCreate", k_HeapCreate}, {"HeapDestroy", k_HeapDestroy},
     {"HeapAlloc", k_HeapAlloc}, {"HeapFree", k_HeapFree}, {"HeapSize", k_HeapSize}, {"HeapReAlloc", k_HeapReAlloc},
     {"QueryPerformanceCounter", k_QueryPerformanceCounter}, {"QueryPerformanceFrequency", k_QueryPerformanceFrequency},

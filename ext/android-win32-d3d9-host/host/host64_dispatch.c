@@ -28,7 +28,11 @@ static int g_nbinds;
 
 static void default_fatal(const char *msg) { fprintf(stderr, "[host64] %s\n", msg); fflush(stderr); abort(); }
 static void (*g_fatal)(const char *) = default_fatal;
+static void (*g_trace)(const char *, const char *);
+void void_host64_set_trace(void (*fn)(const char *dll, const char *name)) { g_trace = fn; }
 void void_host64_set_fatal(void (*fn)(const char *msg)) { g_fatal = fn ? fn : default_fatal; }
+
+void void_host64_fatal(const char *msg) { g_fatal(msg); }
 
 static void fatal(const char *fmt, uint64_t a, const char *s1, const char *s2) {
     char buf[512];
@@ -66,6 +70,11 @@ static int dll_eq(const char *a, const char *b) {         /* DLL names compare w
     return *a == *b;
 }
 
+int void_shim64_has_dll(const char *name) {
+    for (size_t i = 0; i < g_nshims; i++) if (dll_eq(g_shims[i].dll, name)) return 1;
+    return 0;
+}
+
 static void_shim64_fn find_shim(const char *dll, const char *name) {
     for (size_t i = 0; i < g_nshims; i++)
         if (dll_eq(g_shims[i].dll, dll) && !strcmp(g_shims[i].name, name)) return g_shims[i].fn;
@@ -90,6 +99,36 @@ int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t bas
     b->base = base; b->stride = stride; b->count = count; b->imports = imports;
     g_nbinds++;
     return missing;
+}
+
+#define DYN_BASE  0xE5E50000ull
+#define DYN_COUNT 4096
+static void_import64_t g_dynimp[DYN_COUNT];
+static uint32_t g_ndyn;
+
+uint64_t void_hle64_dynamic(const char *dll, const char *name) {
+    int k = -1;
+    for (int i = 0; i < g_nbinds; i++) if (g_binds[i].base == DYN_BASE) k = i;
+    if (k < 0) {
+        if (g_nbinds >= MAX_BINDS) return 0;
+        k = g_nbinds++;
+        g_binds[k].base = DYN_BASE; g_binds[k].stride = 8; g_binds[k].count = DYN_COUNT;
+        g_binds[k].imports = g_dynimp;
+        g_binds[k].fns = (void_shim64_fn *)calloc(DYN_COUNT, sizeof(void_shim64_fn));
+        g_binds[k].fwd = (uint64_t *)calloc(DYN_COUNT, sizeof(uint64_t));
+        if (!g_binds[k].fns || !g_binds[k].fwd) return 0;
+    }
+    for (uint32_t i = 0; i < g_ndyn; i++)
+        if (dll_eq(g_dynimp[i].dll, dll) && !strcmp(g_dynimp[i].name, name)) return DYN_BASE + 8ull * i;
+    if (g_ndyn == DYN_COUNT) return 0;
+    uint32_t i = g_ndyn++;
+    char *d = (char *)malloc(strlen(dll) + 1), *n = (char *)malloc(strlen(name) + 1);
+    if (!d || !n) return 0;
+    strcpy(d, dll); strcpy(n, name);
+    g_dynimp[i].dll = d; g_dynimp[i].name = n;
+    g_binds[k].fns[i] = find_shim(dll, name);
+    if (!g_binds[k].fns[i] && g_resolver) g_binds[k].fwd[i] = g_resolver(dll, name);
+    return DYN_BASE + 8ull * i;
 }
 
 static int hle_lookup(uint64_t target, const bind_t **bp, uint32_t *idx) {
@@ -124,6 +163,7 @@ void dispatch(CPU *c, uint64_t target) {
     const bind_t *b;
     uint32_t i;
     if (hle_lookup(target, &b, &i)) {
+        if (g_trace) g_trace(b->imports[i].dll, b->imports[i].name);
         if (!b->fns[i] && b->fwd[i]) { dispatch(c, b->fwd[i]); return; }   /* a lifted export: it returns for itself */
         if (!b->fns[i]) {
             fatal("unimplemented import %.0llu%s!%s", 0, b->imports[i].dll, b->imports[i].name);
