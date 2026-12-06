@@ -341,6 +341,7 @@ class Lifter:
         self.func_end = 0
         self.jumptables = {}
         self.lea_targets = set()          # rip-relative addresses taken by lea
+        self.table_targets = set()        # arms of image-relative switch tables, read at lift time
         self.md = Cs(CS_ARCH_X86, CS_MODE_64)
         self.md.detail = True
 
@@ -1976,6 +1977,37 @@ class Lifter:
                                 if tg:
                                     self.jumptables[ins.address] = tg
                                     labels.update(t for t in tg if t in insn_addrs)
+
+        # MSVC's switch through a table of image-relative offsets:
+        #     cmp ecx, N / ja default / movsxd rax, ecx / mov ecx, [r14 + rax*4 + table] / add rcx, r14 / jmp rcx
+        # where r14 holds the image base. The arms can sit anywhere in .text, in other pieces of a function that
+        # the compiler split, so they are recorded for generate64 to turn into entries; inside this extent every
+        # instruction is already a label.
+        for k, ins in enumerate(insns):
+            if ins.mnemonic != 'jmp' or not ins.operands or ins.operands[0].type != X86_OP_REG or not self.read_va:
+                continue
+            tbl = count = None
+            for j in range(k - 1, max(k - 14, -1), -1):
+                q = insns[j]
+                if tbl is None and q.mnemonic == 'mov' and len(q.operands) == 2 and q.operands[1].type == X86_OP_MEM                         and q.operands[1].mem.index and q.operands[1].mem.scale == 4 and q.operands[1].mem.base != X86_REG_RIP:
+                    tbl = self.image_lo + q.operands[1].mem.disp
+                elif tbl is not None and q.mnemonic == 'cmp' and len(q.operands) == 2 and q.operands[1].type == X86_OP_IMM:
+                    count = q.operands[1].imm + 1
+                    break
+            if tbl is None or not self.in_image(tbl):
+                continue
+            n = count if count and 0 < count <= 4096 else 0
+            try:
+                raw_t = self.read_va(tbl, 4 * (n or 256))
+            except Exception:
+                continue
+            for e in range(len(raw_t) // 4):
+                t = (self.image_lo + int.from_bytes(raw_t[4 * e:4 * e + 4], 'little', signed=True)) & 0xFFFFFFFFFFFFFFFF
+                if not self.in_image(t):
+                    if n:
+                        continue
+                    break
+                self.table_targets.add(t)
 
         # An indirect jump can compute ANY instruction in this function as its
         # target - a switch arm is often the instruction right after a `ret`,

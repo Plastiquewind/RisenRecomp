@@ -449,6 +449,10 @@ def main():
             if text_lo <= t < text_hi and t not in bounds and plausible_code(read_va, t):
                 targets.add(t)
         lf.lea_targets.clear()
+        for t in lf.table_targets:                      # switch arms outside the function that holds the jump
+            if text_lo <= t < text_hi and t not in bounds:
+                targets.add(t)
+        lf.table_targets.clear()
 
         known = set(bounds)
         starts = sorted(known)
