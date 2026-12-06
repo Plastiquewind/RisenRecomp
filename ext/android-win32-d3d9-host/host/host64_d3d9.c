@@ -26,6 +26,7 @@ extern uint32_t void_dxvk64_native_release(void *native);
 
 #define NKINDS ((unsigned)(sizeof dxvk64_interfaces / sizeof *dxvk64_interfaces))
 #define KIND_DEVICE 2u
+#define KIND_SURFACE 9u            /* IDirect3DSurface9 in guest_slots64.inc */
 #define SLOT_SETNPATCH 79u         /* the only method taking a float by value (xmm1), and GetNPatchMode returns one */
 #define SLOT_GETNPATCH 80u
 #define MAX_ARGS 9                 /* the most any D3D9 method takes after `this` */
@@ -107,7 +108,7 @@ void void_dxvk64_guest_free(uint64_t va) { if (va) void_heap64_free(va); }
 void void_dxvk64_host_log(const char *text) { fprintf(stderr, "[d3d9] %s\n", text); }
 
 /* The method being served and its arguments: what a failed argument unwrap reports. */
-static struct { unsigned kind, slot; uint64_t args[4]; } g_current;
+static struct { unsigned kind, slot; uint64_t args[4]; } g_d3d_call;
 
 void *void_dxvk64_unwrap_guest(uint64_t guest) {
     if (!guest) return NULL;
@@ -115,10 +116,10 @@ void *void_dxvk64_unwrap_guest(uint64_t guest) {
     if (!o) {
         const uint64_t *w = (const uint64_t *)void_guest64_mapped(guest, 16);
         fprintf(stderr, "[d3d9] %s slot %u: argument 0x%llx is not an object (memory %s, words %llx %llx); args %llx %llx %llx %llx\n",
-                dxvk64_interfaces[g_current.kind].name, g_current.slot, (unsigned long long)guest, w ? "mapped" : "unmapped",
+                dxvk64_interfaces[g_d3d_call.kind].name, g_d3d_call.slot, (unsigned long long)guest, w ? "mapped" : "unmapped",
                 w ? (unsigned long long)w[0] : 0ull, w ? (unsigned long long)w[1] : 0ull,
-                (unsigned long long)g_current.args[0], (unsigned long long)g_current.args[1],
-                (unsigned long long)g_current.args[2], (unsigned long long)g_current.args[3]);
+                (unsigned long long)g_d3d_call.args[0], (unsigned long long)g_d3d_call.args[1],
+                (unsigned long long)g_d3d_call.args[2], (unsigned long long)g_d3d_call.args[3]);
         void_host64_fatal("Direct3D 9 call with an object that is not one");
     }
     return o->native;
@@ -163,6 +164,15 @@ static void destroy_obj(d3d_obj *o) {
 }
 
 /* ---- the one shim behind every vtable slot ---- */
+static int g_d3d_trace = -1;                                   /* HOST64_TRACE_D3D=1: render targets, back buffers, resets */
+static int d3d_traced(unsigned kind, unsigned slot) {
+    if (g_d3d_trace < 0) g_d3d_trace = getenv("HOST64_TRACE_D3D") != NULL;
+    if (!g_d3d_trace) return 0;
+    if (kind == KIND_DEVICE) return slot == 14 || slot == 16 || slot == 18 || slot == 28 || slot == 29 || slot == 34 ||
+                                    (slot >= 37 && slot <= 40);
+    return kind == 9 && slot <= 2;                              /* IDirect3DSurface9 reference counting */
+}
+
 static void com_thunk(CPU *c) {
     unsigned kind, slot;
     if (!slot_get(void_dispatch64_import_target(), &kind, &slot)) void_host64_fatal("Direct3D 9: unknown method sentinel");
@@ -172,11 +182,21 @@ static void com_thunk(CPU *c) {
         void_host64_fatal("Direct3D 9 call on an invalid object");
         return;
     }
-    if (slot == 1) { void_dxvk64_native_addref(o->native); c->rax = (uint32_t)++o->refs; return; }
+    if (slot == 1) {
+        void_dxvk64_native_addref(o->native); c->rax = (uint32_t)++o->refs;
+        if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9] %s %llx AddRef -> %d\n", dxvk64_interfaces[kind].name, (unsigned long long)o->guest, o->refs);
+        return;
+    }
     if (slot == 2) {
         void_dxvk64_native_release(o->native);
         c->rax = (uint32_t)--o->refs;
-        if (o->refs <= 0) destroy_obj(o);
+        if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9] %s %llx Release -> %d\n", dxvk64_interfaces[kind].name, (unsigned long long)o->guest, o->refs);
+        /* A surface belongs to its container (the swap chain, a texture): a game may drop its reference to the back
+         * buffer and go on using the pointer, so the wrapper stays and the next wrap of the same native finds it. */
+        if (o->refs <= 0) {
+            if (kind == KIND_SURFACE) o->refs = 0;
+            else destroy_obj(o);
+        }
         return;
     }
     uint64_t a[MAX_ARGS];
@@ -186,8 +206,11 @@ static void com_thunk(CPU *c) {
         a[i] = w ? *w : 0;
     }
     if (kind == KIND_DEVICE && slot == SLOT_SETNPATCH) a[0] = c->xmm[1].u64[0] & 0xFFFFFFFFull;
-    g_current.kind = kind; g_current.slot = slot; memcpy(g_current.args, a, sizeof g_current.args);
-    uint64_t r = void_dxvk64_native_call(kind, o->native, slot, a);
+    g_d3d_call.kind = kind; g_d3d_call.slot = slot; memcpy(g_d3d_call.args, a, sizeof g_d3d_call.args);
+    uint64_t r;
+    if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9] %s slot %u (%llx %llx %llx)\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
+    r = void_dxvk64_native_call(kind, o->native, slot, a);
+    if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9]   -> %x\n", (unsigned)r);
     if (kind == KIND_DEVICE && slot == SLOT_GETNPATCH) { c->xmm[0].u64[0] = r & 0xFFFFFFFFull; c->xmm[0].u64[1] = 0; }
     else c->rax = (uint32_t)r;
 }

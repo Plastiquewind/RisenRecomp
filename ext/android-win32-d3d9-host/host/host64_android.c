@@ -236,6 +236,19 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     char log_path[1200];
     snprintf(log_path, sizeof log_path, "%s/%s", data_dir, PORT_LOG_FILE);
     g_log_file = fopen(log_path, "w");
+    {   /* Diagnosis: userdata/env.txt, one KEY=VALUE per line ('#' comments), e.g. HOST64_TRACE_D3D=1 */
+        char env_path[1200], line[1200];
+        snprintf(env_path, sizeof env_path, "%s/env.txt", data_dir);
+        FILE *f = fopen(env_path, "r");
+        while (f && fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (line[0] == '#' || !eq || eq == line) continue;
+            *eq = 0;
+            if (setenv(line, eq + 1, 1) == 0) host64_log("[env] %s=%s", line, eq + 1);
+        }
+        if (f) fclose(f);
+    }
     int error = part_folder(game_dir, sizeof game_dir, "PORT_PART_GAME", PORT_GAME_STORAGE "/game");
     if (!error) error = part_folder(images_dir, sizeof images_dir, "PORT_PART_IMAGES", PORT_GAME_STORAGE "/images");
     if (error) return error;
