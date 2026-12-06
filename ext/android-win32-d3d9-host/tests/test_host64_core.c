@@ -5,6 +5,7 @@
 #include "../host/host64_mem.c"
 #include "../host/host64_dispatch.c"
 #include "../host/host64_teb.c"
+#include "../host/host64_heap.c"
 #include <setjmp.h>
 #include <stdio.h>
 

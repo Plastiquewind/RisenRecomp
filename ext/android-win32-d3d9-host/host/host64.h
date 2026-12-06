@@ -74,8 +74,18 @@ typedef struct void_thread64 {
     CPU *cpu;                     /* this thread's registers, 16-byte aligned */
     uint64_t teb, stack_base, stack_limit, stack_alloc;   /* guest addresses; stack_base is the high end */
     uint64_t stack_size;
+    uint64_t tls_array;           /* the thread's implicit TLS blocks (gs:[0x58]), 0 when no image has any */
     uint32_t tid;
 } void_thread64_t;
+
+struct void_pe64;
+/* Implicit thread-local storage (the PE TLS directory: __declspec(thread)). Register each mapped image that has a TLS
+ * directory before creating threads: it gets its index (written where the image asked) and every new thread gets a
+ * copy of the image's template. Returns 0, or -1 when the directory is unusable. */
+int void_tls64_add_image(const struct void_pe64 *pe);
+/* Run the TLS callbacks of every registered image (reason 1 = process attach, 2 = thread attach, 3 = thread
+ * detach, 0 = process detach) on thread `t`. */
+void void_tls64_callbacks(void_thread64_t *t, uint32_t reason);
 
 /* One PEB for the process (allocated on first use). Returns its guest address, 0 on failure. */
 uint64_t void_peb64(void);
@@ -152,6 +162,9 @@ void void_kernel32_64_register(void);
 
 /* Standard handles, console, environment and code-page conversion calls (host64_io.c). */
 void void_io64_register(void);
+
+/* Stand-ins for third-party DLLs the host does not run (crash reporting) (host64_thirdparty.c). */
+void void_thirdparty64_register(void);
 
 /* The command line GetCommandLineA/W return, and what ExitProcess / TerminateProcess do (default: exit). */
 void void_process64_set_command_line(const char *line);

@@ -231,8 +231,87 @@ static void k_LCMapStringW(CPU *c) {
     c->rax = (uint64_t)n;
 }
 
+/* ---- lstr*: byte strings in guest memory (ANSI), no locale ---- */
+static const char *gstr(uint64_t va, size_t *len) {
+    size_t n = 0;
+    for (;; n++) {
+        const char *p = (const char *)void_guest64_mapped(va + n, 1);
+        if (!p) return NULL;
+        if (!*p) { *len = n; return (const char *)void_guest64_mapped(va, n + 1); }
+    }
+}
+static void k_lstrlenA(CPU *c) { size_t n; c->rax = gstr(A0(c), &n) ? n : 0; }
+static void k_lstrcpyA(CPU *c) {
+    size_t n; const char *s = gstr(A1(c), &n);
+    char *d = s ? (char *)void_guest64_mapped(A0(c), n + 1) : NULL;
+    if (!s || !d) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    memmove(d, s, n + 1);
+    c->rax = A0(c);
+}
+static void k_lstrcpynA(CPU *c) {
+    int32_t cap = (int32_t)A2(c);
+    size_t n; const char *s = gstr(A1(c), &n);
+    char *d = (s && cap > 0) ? (char *)void_guest64_mapped(A0(c), (uint64_t)cap) : NULL;
+    if (!d) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    size_t k = n < (size_t)cap - 1 ? n : (size_t)cap - 1;
+    memmove(d, s, k);
+    d[k] = 0;
+    c->rax = A0(c);
+}
+static void k_lstrcatA(CPU *c) {
+    size_t dn, sn; const char *d0 = gstr(A0(c), &dn), *s = gstr(A1(c), &sn);
+    char *d = (d0 && s) ? (char *)void_guest64_mapped(A0(c), dn + sn + 1) : NULL;
+    if (!d) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
+    memmove(d + dn, s, sn + 1);
+    c->rax = A0(c);
+}
+static int cmp_a(CPU *c, int fold) {
+    size_t an, bn; const char *a = gstr(A0(c), &an), *b = gstr(A1(c), &bn);
+    if (!a || !b) return 0;
+    for (size_t i = 0;; i++) {
+        int x = (uint8_t)a[i], y = (uint8_t)b[i];
+        if (fold) { if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; }
+        if (x != y) return x < y ? -1 : 1;
+        if (!x) return 0;
+    }
+}
+static void k_lstrcmpA(CPU *c) { c->rax = (uint32_t)(int32_t)cmp_a(c, 0); }
+static void k_lstrcmpiA(CPU *c) { c->rax = (uint32_t)(int32_t)cmp_a(c, 1); }
+/* No environment: every variable is absent (ERROR_ENVVAR_NOT_FOUND). */
+static void k_GetEnvironmentVariable(CPU *c) { io_error(203); c->rax = 0; }
+
+/* shell32: well-known folders, under a fixed profile root. The game layer can later point them at real storage. */
+static const char *folder_for(uint32_t csidl) {
+    switch (csidl & 0xFF) {
+    case 0x05: return "C:\\Users\\player\\Documents";          /* CSIDL_PERSONAL */
+    case 0x1A: return "C:\\Users\\player\\AppData\\Roaming";   /* CSIDL_APPDATA */
+    case 0x1C: return "C:\\Users\\player\\AppData\\Local";     /* CSIDL_LOCAL_APPDATA */
+    case 0x23: return "C:\\ProgramData";                          /* CSIDL_COMMON_APPDATA */
+    case 0x28: return "C:\\Users\\player";                      /* CSIDL_PROFILE */
+    case 0x26: return "C:\\Program Files";
+    case 0x2A: return "C:\\Program Files (x86)";
+    default: return NULL;
+    }
+}
+static void k_SHGetFolderPathA(CPU *c) {
+    const char *f = folder_for((uint32_t)A1(c));
+    if (!f) { c->rax = 0x80070057u; return; }                   /* E_INVALIDARG */
+    size_t n = strlen(f);
+    char *d = (char *)void_guest64_mapped(STK(c, 4), n + 1);
+    if (!d) { c->rax = 0x80070057u; return; }
+    memcpy(d, f, n + 1);
+    c->rax = 0;                                                 /* S_OK */
+}
+
+/* version.dll: no file carries version resources here, so lookups report that none exist
+ * (ERROR_RESOURCE_DATA_NOT_FOUND), as for a file that has none. */
+static void k_NoVersionInfo(CPU *c) { io_error(1812); c->rax = 0; }
+
 void void_io64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
+        {"lstrlenA", k_lstrlenA}, {"lstrcpyA", k_lstrcpyA}, {"lstrcpynA", k_lstrcpynA}, {"lstrcatA", k_lstrcatA},
+        {"lstrcmpA", k_lstrcmpA}, {"lstrcmpiA", k_lstrcmpiA},
+        {"GetEnvironmentVariableA", k_GetEnvironmentVariable}, {"GetEnvironmentVariableW", k_GetEnvironmentVariable},
         {"GetStdHandle", k_GetStdHandle}, {"SetStdHandle", k_SetStdHandle}, {"GetFileType", k_GetFileType},
         {"CloseHandle", k_CloseHandle}, {"WriteFile", k_WriteFile}, {"FlushFileBuffers", k_FlushFileBuffers},
         {"GetConsoleMode", k_GetConsoleMode}, {"WriteConsoleW", k_WriteConsoleW}, {"GetConsoleCP", k_GetConsoleCP}, {"AreFileApisANSI", k_AreFileApisANSI},
@@ -242,4 +321,8 @@ void void_io64_register(void) {
         {"GetStringTypeW", k_GetStringTypeW}, {"LCMapStringW", k_LCMapStringW},
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);
+    void_shim64_register("shell32.dll", "SHGetFolderPathA", k_SHGetFolderPathA);
+    static const char *ver[] = {"GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW", "GetFileVersionInfoA",
+        "GetFileVersionInfoW", "VerQueryValueA", "VerQueryValueW"};
+    for (size_t i = 0; i < sizeof ver / sizeof *ver; i++) void_shim64_register("version.dll", ver[i], k_NoVersionInfo);
 }

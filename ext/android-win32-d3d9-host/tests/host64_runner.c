@@ -17,7 +17,9 @@
 #include "../host/host64_modules.c"
 #include "../host/host64_cpuid.c"
 #include "../host/host64_io.c"
+#include "../host/host64_thirdparty.c"
 #include <stdio.h>
+#include <windows.h>
 
 #define MODULE64(id, file, base, hle, nimports, exe) \
     extern const void_entry64_t id##_dispatch_table[]; extern const uint32_t id##_dispatch_count; \
@@ -58,7 +60,25 @@ static void on_exit_process(uint32_t code) {
     exit((int)code);
 }
 
+/* A fault in lifted code: say which guest address was touched and where the guest was, since the host address
+ * alone means nothing. */
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO) return EXCEPTION_CONTINUE_SEARCH;
+    void_thread64_t *t = void_thread64_current();
+    unsigned long long a = ep->ExceptionRecord->NumberParameters > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    fprintf(stderr, "[fault] code %08lx %s guest address %llx (host %llx); guest rip %llx rsp %llx after %llu imports\n",
+            code, ep->ExceptionRecord->NumberParameters > 1 && ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
+            a - (unsigned long long)(uintptr_t)recomp_guest_base, a, t ? (unsigned long long)t->cpu->rip : 0ull,
+            t ? (unsigned long long)t->cpu->rsp : 0ull, n_imports);
+    fflush(stderr);
+    ExitProcess(3);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int main(int argc, char **argv) {
+    AddVectoredExceptionHandler(1, on_fault);
     if (argc < 2) { fprintf(stderr, "usage: host64_runner <folder of rebased images> [command line]\n"); return 1; }
     trace = getenv("HOST64_TRACE") != NULL;
     void_host64_set_fatal(on_fatal);
@@ -74,6 +94,7 @@ int main(int argc, char **argv) {
     void_kernel32_64_register();
     void_modules64_register();
     void_io64_register();
+    void_thirdparty64_register();
     void_hle64_set_resolver(void_modules64_resolve);
 
     void_pe64_t pe[NMODS];
@@ -93,6 +114,7 @@ int main(int argc, char **argv) {
         }
         free(buf);
         void_modules64_add(mods[i].file, path, &pe[i], mods[i].exe);
+        if (pe[i].tls_rva && void_tls64_add_image(&pe[i])) { fprintf(stderr, "unusable TLS directory in %s\n", mods[i].file); return 1; }
         void_dispatch64_add(mods[i].table, *mods[i].tcount);
         if (mods[i].exe) exe_entry = pe[i].entry;
     }
@@ -107,6 +129,8 @@ int main(int argc, char **argv) {
     void_thread64_t *t = void_thread64_create(8u << 20, 0x100);
     if (!t) { fprintf(stderr, "cannot create the main thread\n"); return 1; }
     void_thread64_enter(t);
+
+    void_tls64_callbacks(t, 1);                                /* TLS callbacks, process attach */
 
     /* DLL entry points, dependencies first (a DLL's C runtime is initialised by its DllMain, DLL_PROCESS_ATTACH = 1). */
     int state[NMODS] = {0};

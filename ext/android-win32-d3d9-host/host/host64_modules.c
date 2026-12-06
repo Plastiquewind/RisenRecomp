@@ -2,6 +2,7 @@
  * LoadLibraryExW, FreeLibrary, RtlPcToFileHeader. A module is an image the loader mapped (void_pe64_map); an
  * import of a system DLL that the host answers has no image, only a pseudo handle. */
 #include "host64.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -163,6 +164,12 @@ static void k_LoadLibraryExW(CPU *c) {
     c->rax = handle_of(n);
     if (!c->rax) set_error_m(ERROR_MOD_NOT_FOUND);
 }
+static void k_LoadLibraryA(CPU *c) {
+    char n[260];
+    if (cstr(n, sizeof n, A0(c))) { set_error_m(ERROR_INVALID_PARAMETER_); c->rax = 0; return; }
+    c->rax = handle_of(n);
+    if (!c->rax) { fprintf(stderr, "[module] LoadLibrary(%s): not available\n", n); set_error_m(ERROR_MOD_NOT_FOUND); }
+}
 static void k_FreeLibrary(CPU *c) { c->rax = by_handle(A0(c)) ? 1 : 0; if (!c->rax) set_error_m(6); }
 static void k_RtlPcToFileHeader(CPU *c) {
     module_t *m = by_address(A0(c));
@@ -175,7 +182,7 @@ void void_modules64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
         {"GetModuleHandleW", k_GetModuleHandleW}, {"GetModuleHandleA", k_GetModuleHandleA},
         {"GetModuleHandleExW", k_GetModuleHandleExW}, {"GetModuleFileNameW", k_GetModuleFileNameW},
-        {"GetProcAddress", k_GetProcAddress}, {"LoadLibraryExW", k_LoadLibraryExW}, {"FreeLibrary", k_FreeLibrary},
+        {"GetProcAddress", k_GetProcAddress}, {"LoadLibraryExW", k_LoadLibraryExW}, {"LoadLibraryA", k_LoadLibraryA}, {"LoadLibraryExA", k_LoadLibraryA}, {"FreeLibrary", k_FreeLibrary},
         {"RtlPcToFileHeader", k_RtlPcToFileHeader},
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);
