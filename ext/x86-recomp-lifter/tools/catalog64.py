@@ -13,6 +13,8 @@ independent kinds of evidence:
                         vtable/callback table names
   * E8/E9 rel32 scan  - direct call and tail-jump targets, which finds the
                         leaf functions .pdata omits
+  * rip-relative lea  - addresses of functions that are stored and called
+                        later, which nothing calls directly
 
 A candidate that lands inside a .pdata function is a label, a switch arm or an
 incremental-link thunk, not a function start; it is dropped. Candidates outside
@@ -169,6 +171,25 @@ def parse_direct_targets(reader, name, lo, hi):
     return out
 
 
+def parse_lea_targets(reader, name, lo, hi):
+    """Targets of `lea reg, [rip + disp32]` (REX.W 8D, mod 00 rm 101) that land in .text: the address of a function
+    that is stored and called later (a factory, a callback), which no E8/E9 and no relocation points at."""
+    sec = next((s for s in reader.sections if s[0] == name), None)
+    if sec is None:
+        return set()
+    _n, sva, _vsize, raw_off, raw_size, _ch = sec
+    seg = reader.raw[raw_off:raw_off + raw_size]
+    out = set()
+    for j in range(len(seg) - 6):
+        if seg[j] not in (0x48, 0x4C) or seg[j + 1] != 0x8D or (seg[j + 2] & 0xC7) != 0x05:
+            continue
+        rel = struct.unpack_from('<i', seg, j + 3)[0]
+        t = sva + j + 7 + rel
+        if lo <= t < hi:
+            out.add(t)
+    return out
+
+
 def disasm_at(reader, va, limit):
     data = reader.read_va(va, min(MAX_SCAN, limit - va))
     if not data:
@@ -218,11 +239,12 @@ def build(path, max_size=0x10000):
     exports = parse_exports(pe, reader)
     reloc = parse_reloc_code_pointers(pe, reader, lo, hi)
     direct = parse_direct_targets(reader, '.text', lo, hi)
+    leas = parse_lea_targets(reader, '.text', lo, hi)
     entry = reader.base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
 
     print('[*] %s: base %#x, .text %#x-%#x' % (path, reader.base, lo, hi))
-    print('[*] .pdata %d, exports %d, DIR64 code pointers %d, E8/E9 targets %d'
-          % (len(pdata), len(exports), len(reloc), len(direct)))
+    print('[*] .pdata %d, exports %d, DIR64 code pointers %d, E8/E9 targets %d, rip-relative lea targets %d'
+          % (len(pdata), len(exports), len(reloc), len(direct), len(leas)))
 
     pstarts = sorted(pdata)
 
@@ -230,7 +252,7 @@ def build(path, max_size=0x10000):
         i = bisect.bisect_right(pstarts, va) - 1
         return i >= 0 and pdata[pstarts[i]] > va
 
-    seeds = set(exports) | reloc | direct
+    seeds = set(exports) | reloc | direct | leas
     if lo <= entry < hi:
         seeds.add(entry)
     seeds = {s for s in seeds if lo <= s < hi and not inside_pdata(s)}
