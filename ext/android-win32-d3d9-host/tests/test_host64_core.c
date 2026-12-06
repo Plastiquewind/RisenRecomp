@@ -1,8 +1,10 @@
 /* Host-side fixture for the 64-bit host core: guest memory, dispatch, imports and host-to-guest calls.
  * Builds with any C compiler on x86-64 or ARM64 (see test_host64_core.py); needs cpu64.h on the include path. */
+#define RECOMP_TLS _Thread_local
 #include "../host/host64.h"
 #include "../host/host64_mem.c"
 #include "../host/host64_dispatch.c"
+#include "../host/host64_teb.c"
 #include <setjmp.h>
 #include <stdio.h>
 
@@ -85,6 +87,26 @@ int main(void) {
     CHECK(strstr(last_msg, "0x7777"));
     if (!setjmp(jb)) { recomp_todo(0x1234, "fsin"); CHECK(!"unreachable"); }
     CHECK(strstr(last_msg, "0x1234") && strstr(last_msg, "fsin"));
+
+    /* TEB and thread record */
+    void_thread64_t *t = void_thread64_create(0x40000, 77);
+    CHECK(t && t->cpu && t->teb && !(t->teb & 0xFFF));
+    void_thread64_enter(t);
+    CHECK(void_thread64_current() == t);
+    CHECK(rd_gs64(TEB64_SELF) == t->teb);
+    CHECK(rd_gs64(TEB64_TID) == 77);
+    CHECK(rd_gs64(TEB64_PEB) == void_peb64() && void_peb64() != 0);
+    CHECK(rd_gs64(TEB64_STACK_BASE) == t->stack_base && rd_gs64(TEB64_STACK_LIMIT) == t->stack_limit);
+    CHECK(t->stack_base - t->stack_limit == 0x40000);
+    CHECK(((t->cpu->rsp + 8) & 15) == 0 && t->cpu->rsp < t->stack_base && t->cpu->rsp >= t->stack_base - 128);
+    CHECK(t->cpu->mxcsr == 0x1F80 && t->cpu->fpu_cw == 0x027F);
+    wr_gs32(TEB64_LAST_ERROR, 5);
+    CHECK(rd_gs32(TEB64_LAST_ERROR) == 5);
+    CHECK(void_call_guest64(t->cpu, 0x2000, a5, 5, 0) == 5);                             /* runs on the new stack */
+    uint64_t tebva = t->teb, stva = t->stack_alloc;
+    void_thread64_destroy(t);
+    CHECK(void_thread64_current() == NULL && recomp_gs_base == NULL);
+    CHECK(void_vm64_size(tebva) == 0 && void_vm64_size(stva) == 0);
 
     printf(failures ? "FAILED %d\n" : "ok\n", failures);
     return failures != 0;

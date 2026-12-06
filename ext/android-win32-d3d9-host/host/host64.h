@@ -47,6 +47,40 @@ int void_vm64_free(uint64_t va);
 /* Size of the allocation whose base is `va`, or 0. */
 uint64_t void_vm64_size(uint64_t va);
 
+/* ---- TEB, stacks and per-thread CPU (host64_teb.c) --------------------------------------------------------- */
+
+/* x64 Windows TEB offsets the guest reads through gs: (not the 32-bit ones). */
+#define TEB64_STACK_BASE   0x08
+#define TEB64_STACK_LIMIT  0x10
+#define TEB64_SELF         0x30
+#define TEB64_PID          0x40
+#define TEB64_TID          0x48
+#define TEB64_TLS_POINTER  0x58   /* ThreadLocalStoragePointer: base of the image TLS blocks, for __declspec(thread) */
+#define TEB64_PEB          0x60
+#define TEB64_LAST_ERROR   0x68
+#define TEB64_DEALLOC_STACK 0x1478
+#define TEB64_TLS_SLOTS    0x1480 /* TlsSlots[64] */
+#define TEB64_TLS_EXPANSION 0x1780
+#define TEB64_SIZE         0x2000
+#define PEB64_SIZE         0x1000
+
+typedef struct void_thread64 {
+    CPU *cpu;                     /* this thread's registers, 16-byte aligned */
+    uint64_t teb, stack_base, stack_limit, stack_alloc;   /* guest addresses; stack_base is the high end */
+    uint64_t stack_size;
+    uint32_t tid;
+} void_thread64_t;
+
+/* One PEB for the process (allocated on first use). Returns its guest address, 0 on failure. */
+uint64_t void_peb64(void);
+/* Create a thread record: a TEB and a stack in the arena, a CPU in the x87/SSE state Windows starts a thread in, rsp
+ * at the top of the stack with 32 bytes of shadow space and a 16-byte-aligned frame as at a function entry. */
+void_thread64_t *void_thread64_create(uint64_t stack_size, uint32_t tid);
+void void_thread64_destroy(void_thread64_t *t);
+/* Make `t` the running guest thread of the calling host thread (sets recomp_gs_base, and returns the record). */
+void void_thread64_enter(void_thread64_t *t);
+void_thread64_t *void_thread64_current(void);
+
 /* ---- dispatch and the import boundary (host64_dispatch.c) ------------------------------------------------ */
 
 /* Layout-compatible with recomp_entry_t / hle_import_t of the generated recomp_dispatch.h (each module has its own
@@ -77,6 +111,22 @@ uint64_t void_call_guest64(CPU *c, uint64_t va, const uint64_t *args, int nargs,
 /* What the dispatcher and recomp_todo end in. The default logs to stderr and aborts; a test installs a handler
  * that longjmps. */
 void void_host64_set_fatal(void (*fn)(const char *msg));
+
+/* ---- PE32+ loader (host64_pe.c) ------------------------------------------------------------------------- */
+
+typedef struct void_pe64 {
+    uint64_t base, size, entry;            /* entry is 0 for an image without one */
+    uint32_t export_rva, export_size, pdata_rva, pdata_size, tls_rva, tls_size;
+    uint32_t imports_bound;
+} void_pe64_t;
+
+/* Map `file` (an x86-64 image already rebased to `expected_base`) into the guest window. `imports` is the lifter's
+ * table for this image, sorted by IAT slot; every slot gets sentinel hle_base + index * hle_stride, and the table
+ * and the image's import directory must list the same slots. Returns 0, or -1 with *err set. */
+int void_pe64_map(const uint8_t *file, size_t size, uint64_t expected_base, const void_import64_t *imports,
+                  uint32_t nimports, uint64_t hle_base, uint64_t hle_stride, void_pe64_t *out, const char **err);
+/* An export of a mapped image by name (ordinal ignored) or, with name NULL, by ordinal. 0 if absent or forwarded. */
+uint64_t void_pe64_export(const void_pe64_t *m, const char *name, uint32_t ordinal);
 
 #ifdef __cplusplus
 }
