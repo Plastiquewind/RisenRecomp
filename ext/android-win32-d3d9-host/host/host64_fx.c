@@ -28,6 +28,7 @@ enum { FXT_VOID = 0, FXT_BOOL, FXT_INT, FXT_FLOAT, FXT_STRING, FXT_TEXTURE, FXT_
        FXT_TEXTURECUBE, FXT_SAMPLER, FXT_SAMPLER1D, FXT_SAMPLER2D, FXT_SAMPLER3D, FXT_SAMPLERCUBE };
 
 typedef struct fx_param fx_param;
+typedef struct { char name[48]; char value[200]; } fx_state;
 typedef struct { char name[48]; char text[160]; int is_string; } fx_ann;
 struct fx_param {
     char name[64], semantic[48];
@@ -39,8 +40,8 @@ struct fx_param {
     char sampler_texture[64];                   /* a sampler: the texture parameter it reads */
     int nann; fx_ann ann[FX_MAX_ANN];
     uint64_t *elem_handles;                     /* handles of the array elements, made on first use */
+    int nsstates; fx_state sstates[16];         /* a sampler: its sampler_state assignments */
 };
-typedef struct { char name[48]; char value[200]; } fx_state;
 typedef struct {
     char name[48];
     uint64_t handle;
@@ -54,17 +55,26 @@ typedef struct {
     int npasses; fx_pass *passes;
     int nann; fx_ann ann[FX_MAX_ANN];
 } fx_tech;
+typedef struct { char name[64]; char *ret; char *params; char ret_sem[48]; } fx_func;
+typedef struct { uint8_t *code; size_t size; char key[320]; int nconst; struct { char name[64]; int regset, index, count; } *consts; uint64_t guest_code, guest_shader, device; } fx_shader;
+typedef struct { char *name; char *data; size_t size; } fx_include;
 typedef struct {
-    char *source; size_t source_len;
+    char *source; size_t source_len;            /* what the game handed over */
+    char *clean;                                /* the source without what only the effect framework reads */
     int nparams; fx_param *params;
     int ntechs; fx_tech *techs;
+    int nfuncs; fx_func *funcs;
+    int nmacros; char **macro_names, **macro_values;
+    int nincludes; fx_include *includes;
     uint64_t creator;
 } fx_model;
 typedef struct {
     fx_model *m;
     uint64_t device;
     int current;                                /* technique index */
-    int in_effect, in_pass;
+    int in_effect, in_pass, pass;
+    fx_shader *vs, *ps;                         /* the compiled shaders of the pass in progress */
+    uint32_t generation, uploaded;              /* value changes since the last constant upload */
 } fx_effect;
 
 static int fx_ci(const char *a, const char *b) {
@@ -76,21 +86,30 @@ static int fx_ci(const char *a, const char *b) {
 typedef struct { const char *s; size_t n; } fx_tok;
 typedef struct { char *text; size_t len, pos; } fx_lex;
 
-static char *fx_strip(const char *src, size_t n, size_t *out_n) {      /* comments and # lines out, string literals kept */
+/* The text the parser reads: comments and # lines become spaces (newlines stay), so offsets match the source. */
+static char *fx_strip(const char *src, size_t n) {
     char *o = (char *)malloc(n + 1);
-    size_t j = 0;
     int bol = 1;
+    memcpy(o, src, n);
+    o[n] = 0;
     for (size_t i = 0; i < n;) {
         char ch = src[i];
-        if (ch == '/' && i + 1 < n && src[i + 1] == '/') { while (i < n && src[i] != '\n') i++; continue; }
-        if (ch == '/' && i + 1 < n && src[i + 1] == '*') { i += 2; while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++; i += 2; o[j++] = ' '; continue; }
-        if (bol && ch == '#') { while (i < n && src[i] != '\n') { if (src[i] == '\\' && i + 1 < n) i++; i++; } continue; }
-        if (ch == '"') { o[j++] = src[i++]; while (i < n && src[i] != '"') o[j++] = src[i++]; if (i < n) o[j++] = src[i++]; bol = 0; continue; }
+        if (ch == '/' && i + 1 < n && src[i + 1] == '/') { while (i < n && src[i] != '\n') o[i++] = ' '; continue; }
+        if (ch == '/' && i + 1 < n && src[i + 1] == '*') {
+            size_t e = i + 2;
+            while (e + 1 < n && !(src[e] == '*' && src[e + 1] == '/')) e++;
+            e = e + 2 < n ? e + 2 : n;
+            for (; i < e; i++) if (o[i] != '\n') o[i] = ' ';
+            continue;
+        }
+        if (bol && ch == '#') {
+            while (i < n && src[i] != '\n') { if (src[i] == '\\' && i + 1 < n && src[i + 1] == '\n') { o[i++] = ' '; } o[i++] = ' '; }
+            continue;
+        }
+        if (ch == '"') { i++; while (i < n && src[i] != '"') i++; if (i < n) i++; bol = 0; continue; }
         if (ch == '\n') bol = 1; else if (ch != ' ' && ch != '\t' && ch != '\r') bol = 0;
-        o[j++] = src[i++];
+        i++;
     }
-    o[j] = 0;
-    *out_n = j;
     return o;
 }
 static void fx_ws(fx_lex *l) { while (l->pos < l->len && isspace((unsigned char)l->text[l->pos])) l->pos++; }
@@ -288,6 +307,12 @@ static void fx_parse_technique(fx_lex *l, fx_model *m) {
     }
 }
 
+typedef struct { size_t a, b; } fx_kill;
+static void fx_add_kill(fx_kill **list, int *n, int *cap, size_t a, size_t b) {
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *list = (fx_kill *)realloc(*list, sizeof(fx_kill) * (size_t)*cap); }
+    (*list)[(*n)++] = (fx_kill){ a, b };
+}
+
 static fx_model *fx_parse(const char *src, size_t n) {
     fx_model *m = (fx_model *)calloc(1, sizeof *m);
     m->params = (fx_param *)calloc(FX_MAX_PARAMS, sizeof(fx_param));
@@ -295,11 +320,18 @@ static fx_model *fx_parse(const char *src, size_t n) {
     m->source = (char *)malloc(n + 1);
     memcpy(m->source, src, n); m->source[n] = 0; m->source_len = n;
     m->creator = fx_name_handle("D3DX9 effect framework for the 64-bit host");
-    fx_lex l; l.text = fx_strip(src, n, &l.len); l.pos = 0;
+    fx_lex l; l.text = fx_strip(src, n); l.len = n; l.pos = 0;
+    fx_kill *kills = NULL; int nkills = 0, capkills = 0;
+    m->funcs = (fx_func *)calloc(256, sizeof(fx_func));
     for (;;) {
         fx_tok t = fx_next(&l);
         if (!t.n) break;
-        if (fx_ieq(t, "technique") || fx_ieq(t, "technique10")) { fx_parse_technique(&l, m); continue; }
+        size_t decl_start = (size_t)(t.s - l.text);
+        if (fx_ieq(t, "technique") || fx_ieq(t, "technique10")) {
+            fx_parse_technique(&l, m);
+            fx_add_kill(&kills, &nkills, &capkills, decl_start, l.pos);
+            continue;
+        }
         if (fx_is(t, "struct") || fx_is(t, "cbuffer")) {
             fx_tok x = fx_next(&l);
             while (x.n && !fx_is(x, "{")) x = fx_next(&l);
@@ -329,10 +361,20 @@ static fx_model *fx_parse(const char *src, size_t n) {
         fx_tok nx = fx_peek(&l);
         if (fx_is(nx, "(")) {                                   /* function: parameters, optional semantic, body */
             fx_next(&l);
-            fx_collect(&l, '(', ')', NULL, 0);
+            char ptext[1024]; ptext[0] = 0;
+            fx_collect(&l, '(', ')', ptext, sizeof ptext);
+            char rsem[48] = "";
             fx_tok a = fx_next(&l);
-            if (fx_is(a, ":")) { fx_next(&l); a = fx_next(&l); }
+            if (fx_is(a, ":")) { fx_tok sm = fx_next(&l); fx_copy(rsem, sizeof rsem, sm); a = fx_next(&l); }
             if (fx_is(a, "{")) fx_skip_braces(&l);
+            if (m->nfuncs < 256) {
+                fx_func *f = &m->funcs[m->nfuncs++];
+                fx_copy(f->name, sizeof f->name, name);
+                size_t rn = (size_t)(name.s - l.text) - decl_start;
+                f->ret = (char *)malloc(rn + 1); memcpy(f->ret, l.text + decl_start, rn); f->ret[rn] = 0;
+                f->params = strdup(ptext);
+                snprintf(f->ret_sem, sizeof f->ret_sem, "%s", rsem);
+            }
             continue;
         }
         char nm[64]; fx_copy(nm, sizeof nm, name);
@@ -340,32 +382,50 @@ static fx_model *fx_parse(const char *src, size_t n) {
         char sem[48] = "";
         fx_ann ann[FX_MAX_ANN]; int nann = 0;
         char sampler_tex[64] = "";
+        fx_state sst[16]; int nsst = 0;
         for (;;) {                                              /* array size, semantic, annotations, initializer */
             fx_tok x = fx_next(&l);
             if (!x.n || fx_is(x, ";")) break;
             if (fx_is(x, "[")) { fx_tok c = fx_next(&l); elems = atoi(c.s); fx_next(&l); continue; }
-            if (fx_is(x, ":")) { fx_tok s = fx_next(&l); fx_copy(sem, sizeof sem, s); continue; }
-            if (fx_is(x, "<")) { nann = fx_annotations(&l, ann); continue; }
+            if (fx_is(x, ":")) {
+                size_t k0 = (size_t)(x.s - l.text);
+                fx_tok s = fx_next(&l); fx_copy(sem, sizeof sem, s);
+                fx_add_kill(&kills, &nkills, &capkills, k0, l.pos);
+                continue;
+            }
+            if (fx_is(x, "<")) {
+                size_t k0 = (size_t)(x.s - l.text);
+                nann = fx_annotations(&l, ann);
+                fx_add_kill(&kills, &nkills, &capkills, k0, l.pos);
+                continue;
+            }
             if (fx_is(x, "=")) {
                 fx_tok v = fx_peek(&l);
                 if (fx_is(v, "{")) { fx_next(&l); fx_skip_braces(&l); }
                 else if (fx_ieq(v, "sampler_state") || fx_ieq(v, "sampler") || fx_ieq(v, "samplerstate")) {
+                    size_t k0 = (size_t)(x.s - l.text);
                     fx_next(&l);
                     fx_tok b = fx_next(&l);
-                    if (fx_is(b, "{")) {                         /* texture = <Name>; ... */
-                        int depth = 1;
-                        while (depth) {
+                    if (fx_is(b, "{")) {                         /* name = value; ... , texture = <Name>; */
+                        for (;;) {
                             fx_tok s = fx_next(&l);
-                            if (!s.n) break;
-                            if (fx_is(s, "{")) depth++;
-                            else if (fx_is(s, "}")) depth--;
-                            else if (fx_ieq(s, "texture")) {
-                                fx_tok e = fx_next(&l), o = fx_next(&l);
-                                (void)e;
-                                if (fx_is(o, "<") || fx_is(o, "(")) { fx_tok nm2 = fx_next(&l); fx_copy(sampler_tex, sizeof sampler_tex, nm2); }
+                            if (!s.n || fx_is(s, "}")) break;
+                            char sname[48]; fx_copy(sname, sizeof sname, s);
+                            fx_tok e = fx_next(&l);
+                            if (!fx_is(e, "=")) continue;
+                            char val[200] = ""; size_t j = 0;
+                            for (;;) {
+                                fx_tok vt = fx_next(&l);
+                                if (!vt.n || fx_is(vt, ";")) break;
+                                if (fx_is(vt, "<") || fx_is(vt, ">") || fx_is(vt, "(") || fx_is(vt, ")")) continue;
+                                if (j + vt.n + 2 < sizeof val) { if (j && vt.s[0] != '|' && val[j - 1] != '|') val[j++] = ' '; memcpy(val + j, vt.s, vt.n); j += vt.n; val[j] = 0; }
                             }
+                            if (!fx_ieq(s, "texture")) {
+                                if (nsst < 16) { snprintf(sst[nsst].name, sizeof sst[nsst].name, "%s", sname); snprintf(sst[nsst].value, sizeof sst[nsst].value, "%s", val); nsst++; }
+                            } else snprintf(sampler_tex, sizeof sampler_tex, "%s", val);
                         }
                     }
+                    fx_add_kill(&kills, &nkills, &capkills, k0, l.pos);
                 } else {
                     int d = 0;                                   /* an expression up to its ';' */
                     for (;;) {
@@ -378,6 +438,8 @@ static fx_model *fx_parse(const char *src, size_t n) {
                 }
             }
         }
+        if (!is_static && !user_type && cls == FXC_OBJECT && (type == FXT_TEXTURE || type == FXT_TEXTURE3D || type == FXT_TEXTURECUBE || type == FXT_STRING))
+            fx_add_kill(&kills, &nkills, &capkills, decl_start, l.pos);   /* nothing the HLSL compiler reads */
         if (is_static) continue;                                /* statics are not parameters */
         fx_param *p = fx_add_param(m, nm);
         if (!p) continue;
@@ -386,8 +448,14 @@ static fx_model *fx_parse(const char *src, size_t n) {
         snprintf(p->semantic, sizeof p->semantic, "%s", sem);
         p->nann = nann; memcpy(p->ann, ann, sizeof(fx_ann) * (size_t)nann);
         snprintf(p->sampler_texture, sizeof p->sampler_texture, "%s", sampler_tex);
+        p->nsstates = nsst; memcpy(p->sstates, sst, sizeof(fx_state) * (size_t)nsst);
         fx_size_param(p);
     }
+    m->clean = (char *)malloc(n + 1);
+    memcpy(m->clean, src, n); m->clean[n] = 0;
+    for (int i = 0; i < nkills; i++)
+        for (size_t k = kills[i].a; k < kills[i].b && k < n; k++) if (m->clean[k] != '\n') m->clean[k] = ' ';
+    free(kills);
     free(l.text);
     return m;
 }
@@ -438,6 +506,7 @@ static fx_ref fx_resolve(fx_effect *e, uint64_t h) {
 static fx_effect *fxs(CPU *c) { return (fx_effect *)dx_state(c); }
 static uint64_t *fx_out(uint64_t va) { return (uint64_t *)void_guest64_mapped(va, 8); }
 static float *fx_storage(fx_effect *e, fx_ref r, uint32_t *bytes, fx_param **pp) {
+    e->generation++;
     if (r.kind == FXR_PARAM) { fx_param *p = &e->m->params[r.a]; *bytes = p->bytes; *pp = p; return p->val; }
     if (r.kind == FXR_ELEM) {
         fx_param *p = &e->m->params[r.a];
@@ -751,6 +820,350 @@ static void fxe_get_texture(CPU *c) {
 static void fxe_get_shader(CPU *c) { uint64_t *pv = fx_out(A2(c)); if (pv) *pv = 0; c->rax = 0x8876086Cu; }
 static void fxe_set_array_range(CPU *c) { c->rax = DX_OK; }
 
+/* ------------------------------------------------------------------------------------------------- shaders */
+/* The shader of a pass: `compile vs_3_0 Func(args)` becomes a wrapper entry that calls Func with the literal
+ * arguments, so the HLSL compiler sees an ordinary entry point; the whole source (without the effect-only parts) is
+ * compiled with it. The bytecode's constant table says which register holds which named constant. */
+static int fx_split_top(char *text, char **items, int max) {          /* commas at depth 0, in place */
+    int n = 0, depth = 0;
+    if (!text[0]) return 0;
+    items[n++] = text;
+    for (char *p = text; *p; p++) {
+        if (*p == '(' || *p == '[') depth++;
+        else if (*p == ')' || *p == ']') depth--;
+        else if (*p == ',' && depth == 0 && n < max) { *p = 0; items[n++] = p + 1; }
+    }
+    for (int i = 0; i < n; i++) { while (*items[i] == ' ') items[i]++; size_t k = strlen(items[i]); while (k && items[i][k - 1] == ' ') items[i][--k] = 0; }
+    return n;
+}
+static void fx_param_name(const char *decl, char *out, size_t cap) {  /* the declared name of "uniform float2 Dir[2] : SEM" */
+    char tmp[256]; snprintf(tmp, sizeof tmp, "%s", decl);
+    char *c = strchr(tmp, ':'); if (c) *c = 0;
+    char *b = strchr(tmp, '['); if (b) *b = 0;
+    size_t k = strlen(tmp); while (k && tmp[k - 1] == ' ') tmp[--k] = 0;
+    size_t i = k; while (i && (isalnum((unsigned char)tmp[i - 1]) || tmp[i - 1] == '_')) i--;
+    snprintf(out, cap, "%s", tmp + i);
+}
+static int fx_is_uniform(const char *p) { return !strncmp(p, "uniform ", 8) || strstr(p, " uniform ") != NULL; }
+
+static char *fx_build_source(fx_model *m, const char *entry, const char *args) {
+    fx_func *f = NULL;
+    for (int i = 0; i < m->nfuncs; i++) if (!strcmp(m->funcs[i].name, entry)) f = &m->funcs[i];
+    if (!f) return NULL;
+    char *pc = strdup(f->params), *ac = strdup(args);
+    char *pi[32], *ai[32];
+    int np = fx_split_top(pc, pi, 32), na = fx_split_top(ac, ai, 32), used = 0;
+    char decl[2048] = "", call[2048] = "";
+    for (int i = 0; i < np; i++) {
+        char name[64];
+        if (strcmp(pi[i], "void") == 0) continue;
+        fx_param_name(pi[i], name, sizeof name);
+        if (fx_is_uniform(pi[i]) && used < na) {
+            snprintf(call + strlen(call), sizeof call - strlen(call), "%s%s", call[0] ? ", " : "", ai[used++]);
+        } else {
+            snprintf(decl + strlen(decl), sizeof decl - strlen(decl), "%s%s", decl[0] ? ", " : "", pi[i]);
+            snprintf(call + strlen(call), sizeof call - strlen(call), "%s%s", call[0] ? ", " : "", name);
+        }
+    }
+    size_t rl = strlen(f->ret); while (rl && f->ret[rl - 1] == ' ') rl--;
+    int is_void = rl >= 4 && !strncmp(f->ret + rl - 4, "void", 4) && (rl == 4 || f->ret[rl - 5] == ' ');
+    /* d3dx9 has isnan(); vkd3d-shader 2.1 does not. The prelude shares the first line, so messages keep their numbers. */
+    static const char prelude[] = "bool isnan(float x){return !(x<0||x>=0);}bool2 isnan(float2 x){return bool2(isnan(x.x),isnan(x.y));}"
+        "bool3 isnan(float3 x){return bool3(isnan(x.x),isnan(x.y),isnan(x.z));}"
+        "bool4 isnan(float4 x){return bool4(isnan(x.x),isnan(x.y),isnan(x.z),isnan(x.w));} ";
+    int want_isnan = strstr(m->clean, "isnan") != NULL;
+    size_t cap = strlen(m->clean) + strlen(f->ret) + strlen(decl) + strlen(call) + sizeof prelude + 256;
+    char *src = (char *)malloc(cap);
+    snprintf(src, cap, "%s%s\n%s __fxentry(%s)%s%s { %s%s(%s); }\n", want_isnan ? prelude : "", m->clean, f->ret, decl, f->ret_sem[0] ? " : " : "", f->ret_sem,
+             is_void ? "" : "return ", f->name, call);
+    free(pc); free(ac);
+    return src;
+}
+
+static void fx_parse_ctab(fx_shader *sh) {
+    const uint32_t *w = (const uint32_t *)sh->code;
+    size_t nw = sh->size / 4;
+    for (size_t i = 1; i < nw;) {
+        uint32_t t = w[i];
+        if ((t & 0xFFFFu) != 0xFFFEu) break;                    /* comments come first */
+        uint32_t len = (t >> 16) & 0x7FFFu;
+        if (len >= 2 && i + 1 + len <= nw && w[i + 1] == 0x42415443u) {          /* 'CTAB' */
+            const uint8_t *base = (const uint8_t *)&w[i + 2];
+            size_t avail = (size_t)(len - 1) * 4;
+            uint32_t nconst, info;
+            memcpy(&nconst, base + 12, 4); memcpy(&info, base + 16, 4);
+            if (nconst > 512 || info + 20ull * nconst > avail) return;
+            sh->consts = calloc(nconst ? nconst : 1, sizeof *sh->consts);
+            for (uint32_t k = 0; k < nconst; k++) {
+                const uint8_t *e = base + info + 20ull * k;
+                uint32_t noff; uint16_t set, idx, cnt;
+                memcpy(&noff, e, 4); memcpy(&set, e + 4, 2); memcpy(&idx, e + 6, 2); memcpy(&cnt, e + 8, 2);
+                if (noff >= avail) continue;
+                snprintf(sh->consts[sh->nconst].name, 64, "%.63s", (const char *)base + noff);
+                sh->consts[sh->nconst].regset = set; sh->consts[sh->nconst].index = idx; sh->consts[sh->nconst].count = cnt;
+                sh->nconst++;
+            }
+            return;
+        }
+        i += 1 + len;
+    }
+}
+
+/* What a compile depends on, so effects made again from the same text share their shaders. */
+static uint64_t fx_source_hash(const fx_model *m) {
+    uint64_t h = 1469598103934665603ull;
+    #define FXH(p, n) for (size_t i_ = 0; i_ < (n); i_++) { h ^= (uint8_t)(p)[i_]; h *= 1099511628211ull; }
+    FXH(m->clean, strlen(m->clean));
+    for (int i = 0; i < m->nmacros; i++) { FXH(m->macro_names[i], strlen(m->macro_names[i])); FXH(m->macro_values[i], strlen(m->macro_values[i])); }
+    for (int i = 0; i < m->nincludes; i++) FXH(m->includes[i].data, m->includes[i].size);
+    #undef FXH
+    return h;
+}
+static fx_shader **g_fx_shaders;
+static int g_fx_nshaders;
+
+static fx_shader *fx_compiled(fx_model *m, const char *entry, const char *args, const char *profile) {
+    char key[320];
+    snprintf(key, sizeof key, "%016llx|%s|%s|%.200s", (unsigned long long)fx_source_hash(m), profile, entry, args);
+    for (int i = 0; i < g_fx_nshaders; i++) if (!strcmp(g_fx_shaders[i]->key, key)) return g_fx_shaders[i]->code ? g_fx_shaders[i] : NULL;
+    g_fx_shaders = (fx_shader **)realloc(g_fx_shaders, sizeof(fx_shader *) * (size_t)(g_fx_nshaders + 1));
+    fx_shader *sh = (fx_shader *)calloc(1, sizeof *sh);
+    g_fx_shaders[g_fx_nshaders++] = sh;
+    snprintf(sh->key, sizeof sh->key, "%s", key);
+    char *src = fx_build_source(m, entry, args);
+    if (!src) { fprintf(stderr, "[fx] no function %s for %s\n", entry, profile); return NULL; }
+    const char **mn = (const char **)m->macro_names, **mv = (const char **)m->macro_values;
+    const char **in = (const char **)calloc((size_t)m->nincludes + 1, sizeof(char *));
+    const unsigned char **id = (const unsigned char **)calloc((size_t)m->nincludes + 1, sizeof(char *));
+    uint32_t *is = (uint32_t *)calloc((size_t)m->nincludes + 1, 4);
+    for (int i = 0; i < m->nincludes; i++) { in[i] = m->includes[i].name; id[i] = (const unsigned char *)m->includes[i].data; is[i] = (uint32_t)m->includes[i].size; }
+    void *code = NULL; size_t csize = 0; char *msg = NULL;
+    int ok = void_hlsl_compile(src, strlen(src), "__fxentry", profile, 0, mn, mv, (unsigned)m->nmacros, in, id, is,
+                               (unsigned)m->nincludes, &code, &csize, &msg);
+    if (!ok) fprintf(stderr, "[fx] %s %s(%s) failed to compile:\n%s\n", profile, entry, args, msg ? msg : "(no message)");
+    free(msg); free(in); free(id); free(is); free(src);
+    if (!ok) return NULL;
+    sh->code = (uint8_t *)code; sh->size = csize;
+    fx_parse_ctab(sh);
+    if (getenv("HOST64_TRACE_FX")) {
+        fprintf(stderr, "[fx] compiled %s %s(%s): %zu bytes, %d constants\n", profile, entry, args, csize, sh->nconst);
+        for (int i = 0; i < sh->nconst; i++) fprintf(stderr, "[fx]     %s set %d reg %d count %d\n", sh->consts[i].name, sh->consts[i].regset, sh->consts[i].index, sh->consts[i].count);
+    }
+    return sh;
+}
+
+/* ------------------------------------------------------------------------------------------------- device state */
+static uint64_t fx_scratch(void) {
+    static uint64_t s;
+    if (!s) s = void_heap64_alloc(8192 + 64, 1);
+    return s;
+}
+
+static uint64_t fx_device_shader(CPU *c, fx_effect *e, fx_shader *sh, int vs) {
+    if (sh->guest_shader && sh->device == e->device) return sh->guest_shader;
+    sh->guest_code = void_heap64_alloc(sh->size, 1);
+    void *g = void_guest64_mapped(sh->guest_code, sh->size);
+    if (!sh->guest_code || !g) return 0;
+    memcpy(g, sh->code, sh->size);
+    uint64_t out = fx_scratch() + 8192;
+    uint64_t *po = (uint64_t *)void_guest64_mapped(out, 8);
+    *po = 0;
+    uint64_t a[2] = { sh->guest_code, out };
+    uint32_t hr = (uint32_t)tx_com(c, e->device, vs ? 91 : 106, a, 2);
+    if (hr != 0 || !*po) { fprintf(stderr, "[fx] device refused a %s (0x%08x)\n", vs ? "vertex shader" : "pixel shader", hr); return 0; }
+    sh->guest_shader = *po; sh->device = e->device;
+    return sh->guest_shader;
+}
+
+/* A parameter's value as shader registers: scalars and vectors one register per element, matrices by column (the
+ * default) or row. Returns the registers written (4 floats each). */
+static int fx_param_regs(const fx_param *p, float *out, int max) {
+    if (!p->val || p->cls == FXC_OBJECT || p->cls == FXC_STRUCT) return 0;
+    int per = p->rows * p->cols, elems = p->elems ? p->elems : 1, n = 0;
+    for (int el = 0; el < elems; el++) {
+        const float *v = p->val + (size_t)el * (size_t)per;
+        float f[16];
+        for (int i = 0; i < per; i++) {
+            if (p->type == FXT_FLOAT) f[i] = v[i];
+            else { int32_t iv; memcpy(&iv, &v[i], 4); f[i] = (float)iv; }
+        }
+        if (p->cls == FXC_MATRIX_COLUMNS || p->cls == FXC_MATRIX_ROWS) {
+            int col_major = p->cls == FXC_MATRIX_COLUMNS;
+            int regs = col_major ? p->cols : p->rows, comps = col_major ? p->rows : p->cols;
+            for (int r = 0; r < regs && n < max; r++, n++) {
+                for (int k = 0; k < 4; k++) out[n * 4 + k] = 0;
+                for (int k = 0; k < comps; k++) out[n * 4 + k] = col_major ? f[k * p->cols + r] : f[r * p->cols + k];
+            }
+        } else if (n < max) {
+            for (int k = 0; k < 4; k++) out[n * 4 + k] = k < per ? f[k] : 0;
+            n++;
+        }
+    }
+    return n;
+}
+
+static fx_param *fx_find_param(fx_model *m, const char *name) {
+    for (int i = 0; i < m->nparams; i++) if (!strcmp(m->params[i].name, name)) return &m->params[i];
+    return NULL;
+}
+
+/* ---- render and sampler states by name */
+enum { FF_NONE = 0, FF_CULL, FF_FILL, FF_SHADE, FF_BLEND, FF_CMP, FF_STENCIL, FF_BLENDOP, FF_FOG, FF_ADDR, FF_FILTER, FF_MASK, FF_MATSRC, FF_FLOAT, FF_PLAIN };
+static const struct { const char *name; int id, fam; } fx_rs[] = {
+    {"ZEnable", 7, FF_PLAIN}, {"FillMode", 8, FF_FILL}, {"ShadeMode", 9, FF_SHADE}, {"ZWriteEnable", 14, FF_PLAIN},
+    {"AlphaTestEnable", 15, FF_PLAIN}, {"LastPixel", 16, FF_PLAIN}, {"SrcBlend", 19, FF_BLEND}, {"DestBlend", 20, FF_BLEND},
+    {"CullMode", 22, FF_CULL}, {"ZFunc", 23, FF_CMP}, {"AlphaRef", 24, FF_PLAIN}, {"AlphaFunc", 25, FF_CMP},
+    {"DitherEnable", 26, FF_PLAIN}, {"AlphaBlendEnable", 27, FF_PLAIN}, {"FogEnable", 28, FF_PLAIN}, {"SpecularEnable", 29, FF_PLAIN},
+    {"FogColor", 34, FF_PLAIN}, {"FogTableMode", 35, FF_FOG}, {"FogStart", 36, FF_FLOAT}, {"FogEnd", 37, FF_FLOAT},
+    {"FogDensity", 38, FF_FLOAT}, {"RangeFogEnable", 48, FF_PLAIN}, {"StencilEnable", 52, FF_PLAIN}, {"StencilFail", 53, FF_STENCIL},
+    {"StencilZFail", 54, FF_STENCIL}, {"StencilPass", 55, FF_STENCIL}, {"StencilFunc", 56, FF_CMP}, {"StencilRef", 57, FF_PLAIN},
+    {"StencilMask", 58, FF_PLAIN}, {"StencilWriteMask", 59, FF_PLAIN}, {"TextureFactor", 60, FF_PLAIN},
+    {"Wrap0", 128, FF_PLAIN}, {"Wrap1", 129, FF_PLAIN}, {"Wrap2", 130, FF_PLAIN}, {"Wrap3", 131, FF_PLAIN},
+    {"Wrap4", 132, FF_PLAIN}, {"Wrap5", 133, FF_PLAIN}, {"Wrap6", 134, FF_PLAIN}, {"Wrap7", 135, FF_PLAIN},
+    {"Clipping", 136, FF_PLAIN}, {"Lighting", 137, FF_PLAIN}, {"Ambient", 139, FF_PLAIN}, {"FogVertexMode", 140, FF_FOG},
+    {"ColorVertex", 141, FF_PLAIN}, {"LocalViewer", 142, FF_PLAIN}, {"NormalizeNormals", 143, FF_PLAIN},
+    {"DiffuseMaterialSource", 145, FF_MATSRC}, {"SpecularMaterialSource", 146, FF_MATSRC}, {"AmbientMaterialSource", 147, FF_MATSRC},
+    {"EmissiveMaterialSource", 148, FF_MATSRC}, {"VertexBlend", 151, FF_PLAIN}, {"ClipPlaneEnable", 152, FF_PLAIN},
+    {"PointSize", 154, FF_FLOAT}, {"PointSize_Min", 155, FF_FLOAT}, {"PointSpriteEnable", 156, FF_PLAIN}, {"PointScaleEnable", 157, FF_PLAIN},
+    {"PointScale_A", 158, FF_FLOAT}, {"PointScale_B", 159, FF_FLOAT}, {"PointScale_C", 160, FF_FLOAT},
+    {"MultiSampleAntialias", 161, FF_PLAIN}, {"MultiSampleMask", 162, FF_PLAIN}, {"PatchEdgeStyle", 163, FF_PLAIN},
+    {"PointSize_Max", 166, FF_FLOAT}, {"IndexedVertexBlendEnable", 167, FF_PLAIN}, {"ColorWriteEnable", 168, FF_MASK},
+    {"TweenFactor", 170, FF_FLOAT}, {"BlendOp", 171, FF_BLENDOP}, {"PositionDegree", 172, FF_PLAIN}, {"NormalDegree", 173, FF_PLAIN},
+    {"ScissorTestEnable", 174, FF_PLAIN}, {"SlopeScaleDepthBias", 175, FF_FLOAT}, {"AntialiasedLineEnable", 176, FF_PLAIN},
+    {"MinTessellationLevel", 178, FF_FLOAT}, {"MaxTessellationLevel", 179, FF_FLOAT},
+    {"TwoSidedStencilMode", 185, FF_PLAIN}, {"CCW_StencilFail", 186, FF_STENCIL}, {"CCW_StencilZFail", 187, FF_STENCIL},
+    {"CCW_StencilPass", 188, FF_STENCIL}, {"CCW_StencilFunc", 189, FF_CMP}, {"ColorWriteEnable1", 190, FF_MASK},
+    {"ColorWriteEnable2", 191, FF_MASK}, {"ColorWriteEnable3", 192, FF_MASK}, {"BlendFactor", 193, FF_PLAIN},
+    {"SRGBWriteEnable", 194, FF_PLAIN}, {"DepthBias", 195, FF_FLOAT}, {"SeparateAlphaBlendEnable", 206, FF_PLAIN},
+    {"SrcBlendAlpha", 207, FF_BLEND}, {"DestBlendAlpha", 208, FF_BLEND}, {"BlendOpAlpha", 209, FF_BLENDOP},
+};
+static const struct { const char *name; int id, fam; } fx_ss[] = {
+    {"AddressU", 1, FF_ADDR}, {"AddressV", 2, FF_ADDR}, {"AddressW", 3, FF_ADDR}, {"BorderColor", 4, FF_PLAIN},
+    {"MagFilter", 5, FF_FILTER}, {"MinFilter", 6, FF_FILTER}, {"MipFilter", 7, FF_FILTER}, {"MipMapLodBias", 8, FF_FLOAT},
+    {"MaxMipLevel", 9, FF_PLAIN}, {"MaxAnisotropy", 10, FF_PLAIN}, {"SRGBTexture", 11, FF_PLAIN}, {"ElementIndex", 12, FF_PLAIN},
+    {"DMapOffset", 13, FF_PLAIN},
+};
+static const struct { int fam; const char *name; uint32_t v; } fx_enum[] = {
+    {FF_CULL, "NONE", 1}, {FF_CULL, "CW", 2}, {FF_CULL, "CCW", 3},
+    {FF_FILL, "POINT", 1}, {FF_FILL, "WIREFRAME", 2}, {FF_FILL, "SOLID", 3},
+    {FF_SHADE, "FLAT", 1}, {FF_SHADE, "GOURAUD", 2}, {FF_SHADE, "PHONG", 3},
+    {FF_BLEND, "ZERO", 1}, {FF_BLEND, "ONE", 2}, {FF_BLEND, "SRCCOLOR", 3}, {FF_BLEND, "INVSRCCOLOR", 4}, {FF_BLEND, "SRCALPHA", 5},
+    {FF_BLEND, "INVSRCALPHA", 6}, {FF_BLEND, "DESTALPHA", 7}, {FF_BLEND, "INVDESTALPHA", 8}, {FF_BLEND, "DESTCOLOR", 9},
+    {FF_BLEND, "INVDESTCOLOR", 10}, {FF_BLEND, "SRCALPHASAT", 11}, {FF_BLEND, "BOTHSRCALPHA", 12}, {FF_BLEND, "BOTHINVSRCALPHA", 13},
+    {FF_BLEND, "BLENDFACTOR", 14}, {FF_BLEND, "INVBLENDFACTOR", 15},
+    {FF_CMP, "NEVER", 1}, {FF_CMP, "LESS", 2}, {FF_CMP, "EQUAL", 3}, {FF_CMP, "LESSEQUAL", 4}, {FF_CMP, "GREATER", 5},
+    {FF_CMP, "NOTEQUAL", 6}, {FF_CMP, "GREATEREQUAL", 7}, {FF_CMP, "ALWAYS", 8},
+    {FF_STENCIL, "KEEP", 1}, {FF_STENCIL, "ZERO", 2}, {FF_STENCIL, "REPLACE", 3}, {FF_STENCIL, "INCRSAT", 4}, {FF_STENCIL, "DECRSAT", 5},
+    {FF_STENCIL, "INVERT", 6}, {FF_STENCIL, "INCR", 7}, {FF_STENCIL, "DECR", 8},
+    {FF_BLENDOP, "ADD", 1}, {FF_BLENDOP, "SUBTRACT", 2}, {FF_BLENDOP, "REVSUBTRACT", 3}, {FF_BLENDOP, "MIN", 4}, {FF_BLENDOP, "MAX", 5},
+    {FF_FOG, "NONE", 0}, {FF_FOG, "EXP", 1}, {FF_FOG, "EXP2", 2}, {FF_FOG, "LINEAR", 3},
+    {FF_ADDR, "WRAP", 1}, {FF_ADDR, "MIRROR", 2}, {FF_ADDR, "CLAMP", 3}, {FF_ADDR, "BORDER", 4}, {FF_ADDR, "MIRRORONCE", 5},
+    {FF_FILTER, "NONE", 0}, {FF_FILTER, "POINT", 1}, {FF_FILTER, "LINEAR", 2}, {FF_FILTER, "ANISOTROPIC", 3},
+    {FF_FILTER, "PYRAMIDALQUAD", 6}, {FF_FILTER, "GAUSSIANQUAD", 7},
+    {FF_MASK, "RED", 1}, {FF_MASK, "GREEN", 2}, {FF_MASK, "BLUE", 4}, {FF_MASK, "ALPHA", 8},
+    {FF_MATSRC, "MATERIAL", 0}, {FF_MATSRC, "COLOR1", 1}, {FF_MATSRC, "COLOR2", 2},
+};
+
+/* The value of a state assignment: a number, symbols (joined with |), TRUE/FALSE, or a parameter by name. */
+static int fx_state_value(fx_model *m, int fam, const char *text, uint32_t *out) {
+    char buf[200]; snprintf(buf, sizeof buf, "%s", text);
+    uint32_t total = 0;
+    for (char *tok = strtok(buf, "| "); tok; tok = strtok(NULL, "| ")) {
+        if (!fx_ci(tok, "true")) { total |= 1; continue; }
+        if (!fx_ci(tok, "false")) continue;
+        if (isdigit((unsigned char)tok[0]) || tok[0] == '-' || tok[0] == '.') {
+            char *end;
+            if (fam == FF_FLOAT) { float f = strtof(tok, &end); uint32_t b; memcpy(&b, &f, 4); total |= b; }
+            else total |= (uint32_t)strtoul(tok, &end, 0);
+            continue;
+        }
+        int found = 0;
+        for (size_t i = 0; i < sizeof fx_enum / sizeof *fx_enum; i++)
+            if (fx_enum[i].fam == fam && !fx_ci(fx_enum[i].name, tok)) { total |= fx_enum[i].v; found = 1; break; }
+        if (!found) {
+            fx_param *p = fx_find_param(m, tok);
+            if (p && p->val) { uint32_t b; memcpy(&b, p->val, 4); if (fam == FF_FLOAT || p->type == FXT_FLOAT) { total |= b; found = 1; } else { total |= b; found = 1; } }
+        }
+        if (!found) return 0;
+    }
+    *out = total;
+    return 1;
+}
+
+static void fx_apply_render_states(CPU *c, fx_effect *e, const fx_pass *ps) {
+    for (int i = 0; i < ps->nstates; i++) {
+        const fx_state *st = &ps->states[i];
+        if (!fx_ci(st->name, "VertexShader") || !fx_ci(st->name, "PixelShader")) continue;
+        int id = -1, fam = FF_PLAIN;
+        for (size_t k = 0; k < sizeof fx_rs / sizeof *fx_rs; k++) if (!fx_ci(fx_rs[k].name, st->name)) { id = fx_rs[k].id; fam = fx_rs[k].fam; break; }
+        uint32_t v;
+        if (id < 0) { static int seen; if (seen++ < 20) fprintf(stderr, "[fx] pass state %s is not applied\n", st->name); continue; }
+        if (!fx_state_value(e->m, fam, st->value, &v)) { fprintf(stderr, "[fx] pass state %s = %s is not understood\n", st->name, st->value); continue; }
+        { uint64_t av[2] = { (uint64_t)id, v }; tx_com(c, e->device, 57, av, 2); }
+    }
+}
+static void fx_apply_sampler(CPU *c, fx_effect *e, const fx_param *sp, uint32_t stage) {
+    for (int i = 0; i < sp->nsstates; i++) {
+        int id = -1, fam = FF_PLAIN;
+        for (size_t k = 0; k < sizeof fx_ss / sizeof *fx_ss; k++) if (!fx_ci(fx_ss[k].name, sp->sstates[i].name)) { id = fx_ss[k].id; fam = fx_ss[k].fam; break; }
+        uint32_t v;
+        if (id < 0 || !fx_state_value(e->m, fam, sp->sstates[i].value, &v)) continue;
+        uint64_t av[3] = { stage, (uint64_t)id, v };
+        tx_com(c, e->device, 69, av, 3);
+    }
+    fx_param *tp = sp->sampler_texture[0] ? fx_find_param(e->m, sp->sampler_texture) : NULL;
+    if (tp && tp->texture) { uint64_t av[2] = { stage, tp->texture }; tx_com(c, e->device, 65, av, 2); }
+}
+
+static void fx_upload_constants(CPU *c, fx_effect *e, fx_shader *sh, int vs, int with_samplers) {
+    uint64_t scratch = fx_scratch();
+    float *buf = (float *)void_guest64_mapped(scratch, 8192);
+    if (!buf) return;
+    for (int i = 0; i < sh->nconst; i++) {
+        fx_param *p = fx_find_param(e->m, sh->consts[i].name);
+        if (!p) continue;
+        int idx = sh->consts[i].index, cnt = sh->consts[i].count;
+        if (sh->consts[i].regset == 3) {                        /* sampler: the stage is the register */
+            if (with_samplers) fx_apply_sampler(c, e, p, vs ? 257u + (uint32_t)idx : (uint32_t)idx);
+            continue;
+        }
+        if (sh->consts[i].regset == 2) {
+            float regs[256 * 4];
+            int n = fx_param_regs(p, regs, 256);
+            if (n > cnt) n = cnt;
+            if (n <= 0) continue;
+            memcpy(buf, regs, (size_t)n * 16);
+            uint64_t av[3] = { (uint64_t)idx, scratch, (uint64_t)n };
+            tx_com(c, e->device, vs ? 94 : 109, av, 3);
+        } else if (sh->consts[i].regset == 0 && p->val) {       /* bool */
+            int32_t *bi = (int32_t *)buf;
+            for (int k = 0; k < cnt && k < (p->elems ? p->elems : 1); k++) { int32_t v; memcpy(&v, &p->val[k], 4); bi[k] = v != 0; }
+            uint64_t av[3] = { (uint64_t)idx, scratch, (uint64_t)cnt };
+            tx_com(c, e->device, vs ? 98 : 113, av, 3);
+        } else if (sh->consts[i].regset == 1 && p->val) {       /* int4 */
+            int32_t *ii = (int32_t *)buf;
+            for (int k = 0; k < cnt; k++) { int32_t v; memcpy(&v, &p->val[k < (p->elems ? p->elems : 1) ? k : 0], 4); ii[k * 4] = v; ii[k * 4 + 1] = ii[k * 4 + 2] = ii[k * 4 + 3] = 0; }
+            uint64_t av[3] = { (uint64_t)idx, scratch, (uint64_t)cnt };
+            tx_com(c, e->device, vs ? 96 : 111, av, 3);
+        }
+    }
+}
+
+/* Everything a pass sets: shaders, render states, then constants and samplers. */
+static uint32_t fx_apply_pass(CPU *c, fx_effect *e, fx_pass *ps) {
+    fx_shader *vs = ps->vs_entry[0] ? fx_compiled(e->m, ps->vs_entry, ps->vs_args, ps->vs_profile) : NULL;
+    fx_shader *pxs = ps->ps_entry[0] ? fx_compiled(e->m, ps->ps_entry, ps->ps_args, ps->ps_profile) : NULL;
+    uint64_t gv = vs ? fx_device_shader(c, e, vs, 1) : 0, gp = pxs ? fx_device_shader(c, e, pxs, 0) : 0;
+    e->vs = vs; e->ps = pxs;
+    fx_apply_render_states(c, e, ps);
+    { uint64_t av[1] = { gv }; tx_com(c, e->device, 92, av, 1); }
+    { uint64_t av[1] = { gp }; tx_com(c, e->device, 107, av, 1); }
+    if (vs) fx_upload_constants(c, e, vs, 1, 1);
+    if (pxs) fx_upload_constants(c, e, pxs, 0, 1);
+    e->uploaded = e->generation;
+    return (ps->vs_entry[0] && !vs) || (ps->ps_entry[0] && !pxs) ? 0x8876086Cu : 0;
+}
+
 /* ID3DXEffect */
 static void fxe_get_pool(CPU *c) { uint64_t *pv = fx_out(A1(c)); if (pv) *pv = 0; c->rax = DX_OK; }
 static void fxe_set_technique(CPU *c) {
@@ -781,8 +1194,22 @@ static void fxe_begin(CPU *c) {                                 /* passes*, flag
     e->in_effect = 1;
     c->rax = DX_OK;
 }
-static void fxe_begin_pass(CPU *c) { fx_effect *e = fxs(c); if (e) e->in_pass = 1; c->rax = DX_OK; }
-static void fxe_commit(CPU *c) { c->rax = DX_OK; }
+static void fxe_begin_pass(CPU *c) {                            /* pass index */
+    fx_effect *e = fxs(c);
+    uint32_t i = (uint32_t)A1(c);
+    if (!e || !e->m->ntechs || i >= (uint32_t)e->m->techs[e->current].npasses) { c->rax = 0x8876086Cu; return; }
+    e->in_pass = 1; e->pass = (int)i;
+    c->rax = e->device ? fx_apply_pass(c, e, &e->m->techs[e->current].passes[i]) : DX_OK;
+}
+static void fxe_commit(CPU *c) {                                /* values set since the pass began */
+    fx_effect *e = fxs(c);
+    if (e && e->device && e->in_pass && e->generation != e->uploaded) {
+        if (e->vs) fx_upload_constants(c, e, e->vs, 1, 1);
+        if (e->ps) fx_upload_constants(c, e, e->ps, 0, 1);
+        e->uploaded = e->generation;
+    }
+    c->rax = DX_OK;
+}
 static void fxe_end_pass(CPU *c) { fx_effect *e = fxs(c); if (e) e->in_pass = 0; c->rax = DX_OK; }
 static void fxe_end(CPU *c) { fx_effect *e = fxs(c); if (e) e->in_effect = 0; c->rax = DX_OK; }
 static void fxe_get_device(CPU *c) {
@@ -829,21 +1256,35 @@ static void fxc_get_literal(CPU *c) { c->rax = 0x8876086Cu; }
 static uint64_t fx_make_effect(fx_model *m, uint64_t device);
 #define FX_MAGIC 0x46343648u    /* "H64F" */
 /* CompileEffect gives the game an ID3DXBuffer holding the "compiled" effect, which it keeps and later hands to
- * D3DXCreateEffect. The buffer here is a private container: the magic and the source text. */
+ * D3DXCreateEffect. The buffer here is a private container: the magic, the macros and include files the compiler was
+ * given (the later create has neither), and the source text. */
+static void fx_put(uint8_t **p, const void *src, size_t n) { memcpy(*p, src, n); *p += n; }
 static void fxc_compile_effect(CPU *c) {                        /* flags, ppEffect (an ID3DXBuffer), ppErrors */
     fx_effect *e = fxs(c);
     uint64_t *pv = fx_out(A2(c));
     uint64_t *pe = fx_out(A3(c));
     if (pe) *pe = 0;
     if (!e || !pv) { c->rax = DX_E_INVALIDARG; return; }
-    uint32_t size = (uint32_t)e->m->source_len + 4;
-    uint64_t buf = make_buffer(size);
+    fx_model *m = e->m;
+    size_t size = 4 + 4 + 4 + 4 + m->source_len;
+    for (int i = 0; i < m->nmacros; i++) size += strlen(m->macro_names[i]) + strlen(m->macro_values[i]) + 2;
+    for (int i = 0; i < m->nincludes; i++) size += strlen(m->includes[i].name) + 1 + 4 + m->includes[i].size;
+    uint64_t buf = make_buffer((uint32_t)size);
     dx_buffer *b = buf ? (dx_buffer *)((const uint64_t *)void_guest64_mapped(buf, 24))[2] : NULL;
     uint8_t *dst = b ? (uint8_t *)void_guest64_mapped(b->data, size) : NULL;
     if (!dst) { c->rax = DX_E_OUTOFMEMORY; return; }
-    uint32_t magic = FX_MAGIC;
-    memcpy(dst, &magic, 4);
-    memcpy(dst + 4, e->m->source, e->m->source_len);
+    uint32_t magic = FX_MAGIC, n32;
+    fx_put(&dst, &magic, 4);
+    n32 = (uint32_t)m->nmacros; fx_put(&dst, &n32, 4);
+    for (int i = 0; i < m->nmacros; i++) { fx_put(&dst, m->macro_names[i], strlen(m->macro_names[i]) + 1); fx_put(&dst, m->macro_values[i], strlen(m->macro_values[i]) + 1); }
+    n32 = (uint32_t)m->nincludes; fx_put(&dst, &n32, 4);
+    for (int i = 0; i < m->nincludes; i++) {
+        fx_put(&dst, m->includes[i].name, strlen(m->includes[i].name) + 1);
+        n32 = (uint32_t)m->includes[i].size; fx_put(&dst, &n32, 4);
+        fx_put(&dst, m->includes[i].data, m->includes[i].size);
+    }
+    n32 = (uint32_t)m->source_len; fx_put(&dst, &n32, 4);
+    fx_put(&dst, m->source, m->source_len);
     *pv = buf;
     c->rax = DX_OK;
 }
@@ -868,24 +1309,95 @@ static uint64_t fx_make_compiler(fx_model *m, uint64_t device) {
     return dx_object("ID3DXEffectCompiler", g_fx_compiler_methods, FX_COMPILER_SLOTS, e);
 }
 
-/* The source the game hands over, as text (the data is not always NUL-terminated). */
-static fx_model *fx_model_from_guest(uint64_t data, uint32_t size) {
-    const char *p = (const char *)void_guest64_mapped(data, size ? size : 1);
+static void fx_add_macro(fx_model *m, const char *name, const char *value) {
+    m->macro_names = (char **)realloc(m->macro_names, sizeof(char *) * (size_t)(m->nmacros + 1));
+    m->macro_values = (char **)realloc(m->macro_values, sizeof(char *) * (size_t)(m->nmacros + 1));
+    m->macro_names[m->nmacros] = strdup(name); m->macro_values[m->nmacros] = strdup(value);
+    m->nmacros++;
+}
+static void fx_add_include(fx_model *m, const char *name, const char *data, size_t size) {
+    m->includes = (fx_include *)realloc(m->includes, sizeof(fx_include) * (size_t)(m->nincludes + 1));
+    fx_include *in = &m->includes[m->nincludes++];
+    in->name = strdup(name); in->data = (char *)malloc(size + 1); memcpy(in->data, data, size); in->data[size] = 0; in->size = size;
+}
+/* #include "x" lines of a text: x is fetched from the game's ID3DXInclude (Open is slot 0, Close slot 1), recursively. */
+static void fx_scan_includes(CPU *c, fx_model *m, uint64_t inc, const char *text, size_t n, int depth) {
+    if (!inc || depth > 8) return;
+    for (size_t i = 0; i + 8 < n; i++) {
+        if (strncmp(text + i, "#include", 8)) continue;
+        size_t j = i + 8;
+        while (j < n && (text[j] == ' ' || text[j] == '\t')) j++;
+        if (j >= n || (text[j] != '"' && text[j] != '<')) continue;
+        char close = text[j] == '"' ? '"' : '>';
+        j++;
+        size_t k = j;
+        while (k < n && text[k] != close && text[k] != '\n') k++;
+        char name[260];
+        size_t len = k - j < 259 ? k - j : 259;
+        memcpy(name, text + j, len); name[len] = 0;
+        int have = 0;
+        for (int q = 0; q < m->nincludes; q++) if (!strcmp(m->includes[q].name, name)) have = 1;
+        if (have) continue;
+        uint64_t sc = fx_scratch();
+        char *g = (char *)void_guest64_mapped(sc + 4096, 260);
+        uint64_t *pdata = (uint64_t *)void_guest64_mapped(sc + 8200, 16);
+        if (!g || !pdata) return;
+        memcpy(g, name, len + 1);
+        pdata[0] = 0; pdata[1] = 0;
+        uint64_t a[5] = { close == '"' ? 0u : 1u, sc + 4096, 0, sc + 8200, sc + 8208 };
+        uint32_t hr = (uint32_t)tx_com(c, inc, 0, a, 5);
+        uint32_t bytes = *(uint32_t *)&pdata[1];
+        const char *d = hr == 0 && pdata[0] ? (const char *)void_guest64_mapped(pdata[0], bytes ? bytes : 1) : NULL;
+        if (!d) { fprintf(stderr, "[fx] include %s was not found (0x%08x)\n", name, hr); continue; }
+        fx_add_include(m, name, d, bytes);
+        { uint64_t cl[1] = { pdata[0] }; tx_com(c, inc, 1, cl, 1); }
+        fx_scan_includes(c, m, inc, m->includes[m->nincludes - 1].data, bytes, depth + 1);
+    }
+}
+
+static void fx_trace_model(const fx_model *m) {
+    fprintf(stderr, "[fx] effect: %d parameters, %d techniques, %d functions, %d macros, %d includes\n", m->nparams, m->ntechs, m->nfuncs, m->nmacros, m->nincludes);
+    for (int i = 0; i < m->nparams; i++) fprintf(stderr, "[fx]   param %s class %d type %d %dx%d[%d] sem '%s'\n", m->params[i].name, m->params[i].cls, m->params[i].type, m->params[i].rows, m->params[i].cols, m->params[i].elems, m->params[i].semantic);
+    for (int i = 0; i < m->ntechs; i++) {
+        fprintf(stderr, "[fx]   technique %s, %d passes\n", m->techs[i].name, m->techs[i].npasses);
+        for (int k = 0; k < m->techs[i].npasses; k++) fprintf(stderr, "[fx]     pass %s vs %s(%s) ps %s(%s)\n", m->techs[i].passes[k].name, m->techs[i].passes[k].vs_entry, m->techs[i].passes[k].vs_args, m->techs[i].passes[k].ps_entry, m->techs[i].passes[k].ps_args);
+    }
+}
+
+/* The source the game hands over (text, a container CompileEffect made, or an fxc binary), as a model. */
+static fx_model *fx_model_create(CPU *c, uint64_t data, uint32_t size, uint64_t defines, uint64_t include) {
+    const uint8_t *p = (const uint8_t *)void_guest64_mapped(data, size ? size : 1);
     if (!p || !size) return NULL;
-    if (size >= 4 && *(const uint32_t *)p == FX_MAGIC) { p += 4; size -= 4; }
-    else if (size >= 4 && (p[0] == 0x01 && p[1] == 0x09 && p[2] == (char)0xFF && p[3] == (char)0xFE)) {
+    fx_model *m;
+    if (size >= 4 && *(const uint32_t *)p == FX_MAGIC) {
+        const uint8_t *q = p + 4, *end = p + size;
+        uint32_t nm, ni, ns;
+        memcpy(&nm, q, 4); q += 4;
+        char **names = (char **)calloc(nm + 1, sizeof(char *)), **values = (char **)calloc(nm + 1, sizeof(char *));
+        for (uint32_t i = 0; i < nm && q < end; i++) { names[i] = (char *)q; q += strlen((const char *)q) + 1; values[i] = (char *)q; q += strlen((const char *)q) + 1; }
+        memcpy(&ni, q, 4); q += 4;
+        const char **inames = (const char **)calloc(ni + 1, sizeof(char *)); const uint8_t **idata = (const uint8_t **)calloc(ni + 1, sizeof(char *)); uint32_t *isizes = (uint32_t *)calloc(ni + 1, 4);
+        for (uint32_t i = 0; i < ni && q < end; i++) { inames[i] = (const char *)q; q += strlen((const char *)q) + 1; memcpy(&isizes[i], q, 4); q += 4; idata[i] = q; q += isizes[i]; }
+        memcpy(&ns, q, 4); q += 4;
+        m = fx_parse((const char *)q, ns);
+        for (uint32_t i = 0; i < nm; i++) fx_add_macro(m, names[i], values[i]);
+        for (uint32_t i = 0; i < ni; i++) fx_add_include(m, inames[i], (const char *)idata[i], isizes[i]);
+        free(names); free(values); free(inames); free(idata); free(isizes);
+    } else if (size >= 4 && p[0] == 0x01 && p[1] == 0x09 && p[2] == 0xFF && p[3] == 0xFE) {
         fprintf(stderr, "[fx] a compiled effect binary (fx_2_0) is not supported yet\n");
         return NULL;
-    }
-    fx_model *m = fx_parse(p, size);
-    if (getenv("HOST64_TRACE_FX")) {
-        fprintf(stderr, "[fx] effect: %d parameters, %d techniques\n", m->nparams, m->ntechs);
-        for (int i = 0; i < m->nparams; i++) fprintf(stderr, "[fx]   param %s class %d type %d %dx%d[%d] sem '%s'\n", m->params[i].name, m->params[i].cls, m->params[i].type, m->params[i].rows, m->params[i].cols, m->params[i].elems, m->params[i].semantic);
-        for (int i = 0; i < m->ntechs; i++) {
-            fprintf(stderr, "[fx]   technique %s, %d passes\n", m->techs[i].name, m->techs[i].npasses);
-            for (int k = 0; k < m->techs[i].npasses; k++) fprintf(stderr, "[fx]     pass %s vs %s(%s) ps %s(%s)\n", m->techs[i].passes[k].name, m->techs[i].passes[k].vs_entry, m->techs[i].passes[k].vs_args, m->techs[i].passes[k].ps_entry, m->techs[i].passes[k].ps_args);
+    } else {
+        m = fx_parse((const char *)p, size);
+        for (uint64_t d = defines; d;) {                       /* D3DXMACRO { Name, Definition }, ended by a NULL Name */
+            const uint64_t *e = (const uint64_t *)void_guest64_mapped(d, 16);
+            if (!e || !e[0]) break;
+            const char *nm = (const char *)void_guest64_mapped(e[0], 1), *df = e[1] ? (const char *)void_guest64_mapped(e[1], 1) : "";
+            if (nm) fx_add_macro(m, nm, df ? df : "");
+            d += 16;
         }
+        fx_scan_includes(c, m, include, m->source, m->source_len, 0);
     }
+    if (getenv("HOST64_TRACE_FX")) fx_trace_model(m);
     return m;
 }
 
@@ -893,7 +1405,7 @@ static fx_model *fx_model_from_guest(uint64_t data, uint32_t size) {
 static void fx_CreateEffect(CPU *c) {
     uint64_t *pv = fx_out(dx_stack(c, 7)), *pe = fx_out(dx_stack(c, 8));
     if (pe) *pe = 0;
-    fx_model *m = fx_model_from_guest(A1(c), (uint32_t)A2(c));
+    fx_model *m = fx_model_create(c, A1(c), (uint32_t)A2(c), A3(c), dx_stack(c, 4));
     if (!pv || !m) { c->rax = 0x88760B59u; return; }
     *pv = fx_make_effect(m, A0(c));
     c->rax = *pv ? DX_OK : DX_E_OUTOFMEMORY;
@@ -902,7 +1414,7 @@ static void fx_CreateEffect(CPU *c) {
 static void fx_CreateEffectCompiler(CPU *c) {
     uint64_t *pv = fx_out(dx_stack(c, 5)), *pe = fx_out(dx_stack(c, 6));
     if (pe) *pe = 0;
-    fx_model *m = fx_model_from_guest(A0(c), (uint32_t)A1(c));
+    fx_model *m = fx_model_create(c, A0(c), (uint32_t)A1(c), A2(c), A3(c));
     if (!pv || !m) { c->rax = 0x88760B59u; return; }
     *pv = fx_make_compiler(m, 0);
     c->rax = *pv ? DX_OK : DX_E_OUTOFMEMORY;

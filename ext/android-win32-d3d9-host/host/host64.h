@@ -235,6 +235,11 @@ int void_files64_resolve(const char *guest, char *host, size_t cap);
 /* D3DX 9 (host64_d3dx.c). */
 void void_d3dx64_register(void);
 void void_fx64_register(void);
+/* hlsl_vkd3d.c: HLSL to Direct3D 9 bytecode (vkd3d-shader). The desktop runner links it too. */
+int void_hlsl_compile(const char *source, size_t size, const char *entry, const char *profile, uint32_t flags,
+    const char *const *macro_names, const char *const *macro_values, unsigned macro_count,
+    const char *const *include_names, const unsigned char *const *include_data, const uint32_t *include_sizes,
+    unsigned include_count, void **code, size_t *code_size, char **messages);
 
 /* The import sentinel the shim now running was called through: lets one shim serve many imports (COM method tables). */
 uint64_t void_dispatch64_import_target(void);
