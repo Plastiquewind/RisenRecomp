@@ -244,6 +244,222 @@ static void d_CreateEffect(CPU *c) {
     void_host64_fatal("D3DXCreateEffect is not implemented yet");
 }
 
+/* ---- textures: DDS files only (what the game ships), loaded through the device's own COM methods ---- */
+#define DX_E_INVALIDDATA 0x88760B59u
+#define DX_E_NOTFOUND 0x88760866u
+#define TX_DEFAULT 0xFFFFFFFFu
+#define TX_DEFAULT_NONPOW2 0xFFFFFFFEu
+#define TX_FROM_FILE 0xFFFFFFFDu
+#define TX_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+
+/* Call slot `slot` of the guest COM object `obj` with `this` first, from inside a shim. */
+static uint64_t tx_com(CPU *c, uint64_t obj, int slot, const uint64_t *args, int n) {
+    const uint64_t *vt = (const uint64_t *)void_guest64_mapped(obj, 8);
+    const uint64_t *fn = vt ? (const uint64_t *)void_guest64_mapped(*vt + 8ull * (uint64_t)slot, 8) : NULL;
+    uint64_t a[16];
+    if (!fn || n > 15) return 0x80004005u;
+    a[0] = obj;
+    for (int i = 0; i < n; i++) a[i + 1] = args[i];
+    return void_call_guest64(c, *fn, a, n + 1, 0) & 0xFFFFFFFFu;
+}
+
+typedef struct { uint32_t width, height, depth, mips, format, rtype, offset; } tx_info;   /* rtype: 3 texture, 4 volume, 5 cube */
+
+static uint32_t tx_dds_format(const uint8_t *pf) {
+    uint32_t v[8];
+    memcpy(v, pf, 32);
+    uint32_t flags = v[1], fourcc = v[2], bits = v[3], r = v[4], g = v[5], b = v[6], a = v[7];
+    if (flags & 0x4) return fourcc;
+    if (flags & 0x40) {
+        if (bits == 32) {
+            if (r == 0xFF0000 && g == 0xFF00 && b == 0xFF) return (flags & 1) && a ? 21 : 22;
+            if (r == 0xFF && g == 0xFF00 && b == 0xFF0000) return (flags & 1) && a ? 32 : 33;
+            if (r == 0x3FF00000 && g == 0xFFC00 && b == 0x3FF) return 35;
+            if (r == 0x3FF && g == 0xFFC00 && b == 0x3FF00000) return 31;
+            if (r == 0xFFFF && g == 0xFFFF0000) return 34;
+        }
+        if (bits == 24) return 20;
+        if (bits == 16) {
+            if (r == 0xF800 && g == 0x7E0 && b == 0x1F) return 23;
+            if (r == 0x7C00 && g == 0x3E0 && b == 0x1F) return (flags & 1) && a ? 25 : 24;
+            if (r == 0xF00 && g == 0xF0 && b == 0xF) return 26;
+        }
+    }
+    if (flags & 0x20000) { if (bits == 8) return 50; if (bits == 16) return (flags & 1) ? 51 : 81; }
+    if ((flags & 0x2) && bits == 8) return 28;
+    if ((flags & 0x80000) && bits == 16) return 60;
+    return 0;
+}
+
+/* Bytes per pixel, or per 4x4 block when `block` is set; 0 for a format this loader does not know. */
+static uint32_t tx_format_unit(uint32_t f, int *block) {
+    *block = 0;
+    switch (f) {
+    case 21: case 22: case 31: case 32: case 33: case 34: case 35: return 4;
+    case 20: return 3;
+    case 23: case 24: case 25: case 26: case 51: case 60: case 81: return 2;
+    case 28: case 50: return 1;
+    case 111: return 2; case 112: return 4; case 113: return 8; case 114: return 4; case 115: return 8; case 116: return 16;
+    case TX_FOURCC('D', 'X', 'T', '1'): case TX_FOURCC('A', 'T', 'I', '1'): *block = 1; return 8;
+    case TX_FOURCC('D', 'X', 'T', '2'): case TX_FOURCC('D', 'X', 'T', '3'): case TX_FOURCC('D', 'X', 'T', '4'):
+    case TX_FOURCC('D', 'X', 'T', '5'): case TX_FOURCC('A', 'T', 'I', '2'): *block = 1; return 16;
+    default: return 0;
+    }
+}
+static uint32_t tx_pitch(uint32_t f, uint32_t w) {
+    int blk; uint32_t u = tx_format_unit(f, &blk);
+    return blk ? ((w + 3) / 4 ? (w + 3) / 4 : 1) * u : w * u;
+}
+static uint32_t tx_rows(uint32_t f, uint32_t h) {
+    int blk; (void)tx_format_unit(f, &blk);
+    return blk ? ((h + 3) / 4 ? (h + 3) / 4 : 1) : h;
+}
+
+static int tx_parse(const uint8_t *d, uint32_t size, tx_info *t) {
+    uint32_t h[31];
+    int blk;
+    if (!d || size < 128 || memcmp(d, "DDS ", 4)) return 0;
+    memcpy(h, d + 4, 124);                                     /* size, flags, height, width, pitch, depth, mips, ... */
+    t->height = h[2]; t->width = h[3]; t->depth = h[5]; t->mips = h[6] ? h[6] : 1;
+    t->format = tx_dds_format(d + 4 + 72);
+    t->rtype = (h[26] & 0x200) ? 5 : (h[26] & 0x200000) ? 4 : 3;       /* caps2 */
+    if (t->rtype != 4) t->depth = 1;
+    t->offset = 128;
+    return t->width && t->height && tx_format_unit(t->format, &blk) != 0;
+}
+
+static void tx_fill_info(uint64_t out, const tx_info *t) {
+    uint32_t *o = (uint32_t *)void_guest64_mapped(out, 28);
+    if (!o) return;
+    o[0] = t->width; o[1] = t->height; o[2] = t->depth; o[3] = t->mips; o[4] = t->format; o[5] = t->rtype; o[6] = 4;   /* D3DXIFF_DDS */
+}
+
+static uint8_t *tx_read_file(uint64_t name_va, size_t *size) {
+    const char *name = (const char *)void_guest64_mapped(name_va, 1);
+    char host[1024];
+    if (!name || !void_files64_resolve(name, host, sizeof host)) return NULL;
+    FILE *f = fopen(host, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *d = n >= 0 ? (uint8_t *)malloc((size_t)n + 1) : NULL;
+    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
+    fclose(f);
+    *size = d ? (size_t)n : 0;
+    return d;
+}
+
+/* The texture the file describes, made on the device and filled level by level. Format, size and mip count follow the
+ * file (a smaller request drops large levels the way D3DX_SKIP_DDS_MIP_LEVELS does; nothing is resampled). */
+static uint32_t tx_load(CPU *c, uint64_t device, const uint8_t *d, uint32_t size, uint32_t width, uint32_t mips,
+                        uint32_t usage, uint32_t pool, uint32_t filter, uint64_t srcinfo, uint64_t out, int cube) {
+    tx_info t;
+    if (!tx_parse(d, size, &t)) { fprintf(stderr, "[d3dx] texture data is not a supported DDS (%u bytes)\n", size); return DX_E_INVALIDDATA; }
+    tx_fill_info(srcinfo, &t);
+    if ((t.rtype == 5) != (cube != 0)) return DX_E_INVALIDDATA;
+    uint32_t skip = (filter != TX_DEFAULT && (filter >> 26) & 0x1F) ? (filter >> 26) & 0x1F : 0;
+    uint32_t want_w = (width == TX_DEFAULT || width == TX_DEFAULT_NONPOW2 || width == TX_FROM_FILE || !width) ? 0 : width;
+    if (want_w) while (skip + 1 < t.mips && (t.width >> skip) > want_w) skip++;
+    if (skip >= t.mips) skip = t.mips - 1;
+    uint32_t w = t.width >> skip ? t.width >> skip : 1, h = t.height >> skip ? t.height >> skip : 1;
+    uint32_t file_levels = t.mips - skip;
+    uint32_t levels = (mips == TX_FROM_FILE || mips == TX_DEFAULT || mips == 0 || mips > file_levels) ? file_levels : mips;
+    uint64_t *pv = (uint64_t *)void_guest64_mapped(out, 8);
+    if (!pv) return DX_E_INVALIDARG;
+    uint64_t scratch = void_heap64_alloc(32, 1), lr = scratch + 8;       /* [texture pointer][D3DLOCKED_RECT: pitch, bits] */
+    uint64_t *ptex = (uint64_t *)void_guest64_mapped(scratch, 8);
+    if (!scratch || !ptex) return DX_E_OUTOFMEMORY;
+    *ptex = 0;
+    uint32_t hr;
+    if (cube) { uint64_t a[7] = { w, levels, usage, t.format, pool, scratch, 0 }; hr = (uint32_t)tx_com(c, device, 25, a, 7); }
+    else { uint64_t a[8] = { w, h, levels, usage, t.format, pool, scratch, 0 }; hr = (uint32_t)tx_com(c, device, 23, a, 8); }
+    if (hr != DX_OK || !*ptex) {
+        fprintf(stderr, "[d3dx] CreateTexture %ux%u format 0x%x failed: 0x%08x\n", w, h, t.format, hr);
+        void_heap64_free(scratch);
+        return hr ? hr : DX_E_INVALIDARG;
+    }
+    uint64_t tex = *ptex;
+    uint32_t off = t.offset;
+    for (int face = 0; face < (cube ? 6 : 1); face++)
+        for (uint32_t l = 0; l < t.mips; l++) {
+            uint32_t lw = t.width >> l ? t.width >> l : 1, lh = t.height >> l ? t.height >> l : 1;
+            uint32_t pitch = tx_pitch(t.format, lw), rows = tx_rows(t.format, lh), bytes = pitch * rows;
+            if ((uint64_t)off + bytes > size) goto done;
+            if (l >= skip && l - skip < levels) {
+                uint32_t dl = l - skip;
+                uint64_t la[5] = { dl, lr, 0, 0, 0 }, ua[2] = { dl, 0 };
+                int nl = 4, nu = 1;
+                if (cube) { la[0] = (uint64_t)face; la[1] = dl; la[2] = lr; nl = 5; ua[0] = (uint64_t)face; ua[1] = dl; nu = 2; }
+                if (tx_com(c, tex, 19, la, nl) == DX_OK) {
+                    const uint8_t *lrp = (const uint8_t *)void_guest64_mapped(lr, 16);
+                    int32_t dpitch = lrp ? *(const int32_t *)lrp : 0;
+                    uint64_t bits = lrp ? *(const uint64_t *)(lrp + 8) : 0;
+                    uint32_t dw = dpitch > 0 ? (uint32_t)dpitch : pitch;
+                    uint8_t *dst = (uint8_t *)void_guest64_mapped(bits, (uint64_t)dw * rows);
+                    if (dst) for (uint32_t r = 0; r < rows; r++) memcpy(dst + (uint64_t)r * dw, d + off + (uint64_t)r * pitch, pitch < dw ? pitch : dw);
+                    tx_com(c, tex, 20, ua, nu);
+                }
+            }
+            off += bytes;
+        }
+done:
+    void_heap64_free(scratch);
+    *pv = tex;
+    return DX_OK;
+}
+
+static void d_GetImageInfoFromFileInMemory(CPU *c) {           /* data, size, info */
+    tx_info t;
+    const uint8_t *d = (const uint8_t *)void_guest64_mapped(A0(c), A1(c) ? A1(c) : 1);
+    if (!tx_parse(d, (uint32_t)A1(c), &t)) {
+        fprintf(stderr, "[d3dx] GetImageInfoFromFileInMemory: unsupported image (%u bytes)\n", (unsigned)A1(c));
+        c->rax = DX_E_INVALIDDATA;
+        return;
+    }
+    tx_fill_info(A2(c), &t);
+    c->rax = DX_OK;
+}
+static void d_GetImageInfoFromFileA(CPU *c) {                  /* file, info */
+    size_t n = 0; uint8_t *d = tx_read_file(A0(c), &n);
+    tx_info t;
+    if (!d) { c->rax = DX_E_NOTFOUND; return; }
+    int ok = tx_parse(d, (uint32_t)n, &t);
+    free(d);
+    if (!ok) { c->rax = DX_E_INVALIDDATA; return; }
+    tx_fill_info(A1(c), &t);
+    c->rax = DX_OK;
+}
+/* (device, data, size, w, h, mips, usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, texture) */
+static void d_CreateTextureFromFileInMemoryEx(CPU *c) {
+    const uint8_t *d = (const uint8_t *)void_guest64_mapped(A1(c), A2(c) ? A2(c) : 1);
+    c->rax = tx_load(c, A0(c), d, (uint32_t)A2(c), (uint32_t)A3(c), (uint32_t)dx_stack(c, 5), (uint32_t)dx_stack(c, 6),
+                     (uint32_t)dx_stack(c, 8), (uint32_t)dx_stack(c, 9), dx_stack(c, 12), dx_stack(c, 14), 0);
+}
+/* (device, data, size, edge, mips, usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, cube) */
+static void d_CreateCubeTextureFromFileInMemoryEx(CPU *c) {
+    const uint8_t *d = (const uint8_t *)void_guest64_mapped(A1(c), A2(c) ? A2(c) : 1);
+    c->rax = tx_load(c, A0(c), d, (uint32_t)A2(c), (uint32_t)A3(c), (uint32_t)dx_stack(c, 4), (uint32_t)dx_stack(c, 5),
+                     (uint32_t)dx_stack(c, 7), (uint32_t)dx_stack(c, 8), dx_stack(c, 11), dx_stack(c, 13), 1);
+}
+/* (device, file, w, h, mips, usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, texture) */
+static void d_CreateTextureFromFileExA(CPU *c) {
+    size_t n = 0; uint8_t *d = tx_read_file(A1(c), &n);
+    if (!d) { c->rax = DX_E_NOTFOUND; return; }
+    c->rax = tx_load(c, A0(c), d, (uint32_t)n, (uint32_t)A2(c), (uint32_t)dx_stack(c, 4), (uint32_t)dx_stack(c, 5),
+                     (uint32_t)dx_stack(c, 7), (uint32_t)dx_stack(c, 8), dx_stack(c, 11), dx_stack(c, 13), 0);
+    free(d);
+}
+/* (device, file, edge, mips, usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, cube) */
+static void d_CreateCubeTextureFromFileExA(CPU *c) {
+    size_t n = 0; uint8_t *d = tx_read_file(A1(c), &n);
+    if (!d) { c->rax = DX_E_NOTFOUND; return; }
+    c->rax = tx_load(c, A0(c), d, (uint32_t)n, (uint32_t)A2(c), (uint32_t)A3(c), (uint32_t)dx_stack(c, 4),
+                     (uint32_t)dx_stack(c, 6), (uint32_t)dx_stack(c, 7), dx_stack(c, 10), dx_stack(c, 12), 1);
+    free(d);
+}
+static void d_FilterTexture(CPU *c) { c->rax = DX_OK; }        /* the levels come from the file; nothing to regenerate yet */
+
 void void_d3dx64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
         {"D3DXCreateBuffer", d_CreateBuffer}, {"D3DXCreateFontA", d_CreateFont}, {"D3DXCreateFontW", d_CreateFont},
@@ -251,6 +467,11 @@ void void_d3dx64_register(void) {
         {"D3DXGetShaderSize", d_GetShaderSize}, {"D3DXVec3Normalize", d_Vec3Normalize},
         {"D3DXMatrixOrthoOffCenterLH", d_MatrixOrthoOffCenterLH}, {"D3DXCreateEffectPool", d_CreateEffectPool},
         {"D3DXCreateEffect", d_CreateEffect},
+        {"D3DXGetImageInfoFromFileInMemory", d_GetImageInfoFromFileInMemory}, {"D3DXGetImageInfoFromFileA", d_GetImageInfoFromFileA},
+        {"D3DXCreateTextureFromFileInMemoryEx", d_CreateTextureFromFileInMemoryEx},
+        {"D3DXCreateCubeTextureFromFileInMemoryEx", d_CreateCubeTextureFromFileInMemoryEx},
+        {"D3DXCreateTextureFromFileExA", d_CreateTextureFromFileExA}, {"D3DXCreateCubeTextureFromFileExA", d_CreateCubeTextureFromFileExA},
+        {"D3DXFilterTexture", d_FilterTexture},
     };
     (void)dx_float_bits; (void)g_dx_free_state;
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("d3dx9_39.dll", t[i].name, t[i].fn);

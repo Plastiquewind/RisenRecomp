@@ -507,7 +507,7 @@ static const struct { const char *name; void_shim64_fn fn; } k32[] = {
     {"GetProcessHeap", k_GetProcessHeap}, {"HeapCreate", k_HeapCreate}, {"HeapDestroy", k_HeapDestroy},
     {"HeapAlloc", k_HeapAlloc}, {"HeapFree", k_HeapFree}, {"HeapSize", k_HeapSize}, {"HeapReAlloc", k_HeapReAlloc},
     {"QueryPerformanceCounter", k_QueryPerformanceCounter}, {"QueryPerformanceFrequency", k_QueryPerformanceFrequency},
-    {"GetSystemTimeAsFileTime", k_GetSystemTimeAsFileTime},
+    {"GetSystemTimeAsFileTime", k_GetSystemTimeAsFileTime}, {"GetSystemTimePreciseAsFileTime", k_GetSystemTimeAsFileTime},
     {"IsProcessorFeaturePresent", k_IsProcessorFeaturePresent}, {"InitializeSListHead", k_InitializeSListHead},
     {"GetStartupInfoW", k_GetStartupInfoW}, {"GetACP", k_GetACP}, {"GetOEMCP", k_GetOEMCP},
     {"GetCommandLineA", k_GetCommandLineA}, {"GetCommandLineW", k_GetCommandLineW},
