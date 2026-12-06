@@ -109,6 +109,16 @@
       "exe": false,
       "path": "bin\\Music.dll",
       "rebased_sha256": "67d822e6e872d6b69a461e573a69f35c1fb30cfa600a48b5a597936f8ab3c34c"
+    },
+    {
+      "name": "script-game",
+      "file": "Script_Game.dll",
+      "sha256": "f38f333910b7f171f8eb9a99936b5386c78dd758c3283e93a2b6a3f32e1d2383",
+      "base": "0x1f0000000",
+      "hle_base": "0xe5ee0000",
+      "exe": false,
+      "path": "bin\\scripts\\Script_Game.dll",
+      "rebased_sha256": "c7714be67ec550dc541b8936cc2248032a5a1afcac24c7e3e803dcfc73abbcbf"
     }
   ]
 }

@@ -39,7 +39,9 @@ MODULES = [
     ("gui2", "GUI2.dll", 0x1C0000000, False),
     ("importer", "Importer.dll", 0x1D0000000, False),
     ("music", "Music.dll", 0x1E0000000, False),
+    ("script-game", "Script_Game.dll", 0x1F0000000, False),     # bin\scripts\, loaded by the game with LoadLibrary
 ]
+SUBDIRS = {"script-game": "scripts"}
 
 
 def lift(name, game_dir):
@@ -49,7 +51,7 @@ def lift(name, game_dir):
     idx = names.index(name)
     _, file, base, is_exe = MODULES[idx]
     hle = HLE_FIRST + HLE_STEP * idx
-    src = os.path.join(game_dir, "bin", file)
+    src = os.path.join(game_dir, "bin", SUBDIRS.get(name, ""), file)
     raw = open(src, "rb").read()
     sha = hashlib.sha256(raw).hexdigest()
 
@@ -74,7 +76,7 @@ def lift(name, game_dir):
     cfg = json.load(open(cfg_path))
     cfg["modules"] = [m for m in cfg["modules"] if m["name"] != name]
     cfg["modules"].append({"name": name, "file": file, "sha256": sha, "base": hex(base), "hle_base": hex(hle),
-                           "exe": is_exe, "path": "bin\\" + file,
+                           "exe": is_exe, "path": "bin\\" + (SUBDIRS[name] + "\\" if name in SUBDIRS else "") + file,
                            "rebased_sha256": hashlib.sha256(rebased).hexdigest()})
     cfg["modules"].sort(key=lambda m: int(m["base"], 16))
     json.dump(cfg, open(cfg_path, "w"), indent=2)
