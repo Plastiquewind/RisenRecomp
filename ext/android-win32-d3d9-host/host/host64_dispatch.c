@@ -169,7 +169,19 @@ static void (*find_body(uint64_t target))(CPU *) {
     return NULL;
 }
 
+/* The last guest call targets, newest last: what a fault report shows to say where the guest was. */
+#define HIST 64
+static uint64_t g_hist[HIST];
+static unsigned g_nhist;
+int void_dispatch64_history(uint64_t *out, int max) {
+    int n = (int)(g_nhist < HIST ? g_nhist : HIST);
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) out[i] = g_hist[(g_nhist - (unsigned)n + (unsigned)i) % HIST];
+    return n;
+}
+
 void dispatch(CPU *c, uint64_t target) {
+    g_hist[g_nhist++ % HIST] = target;
     void (*fn)(CPU *) = find_body(target);
     if (fn) { fn(c); return; }
     const bind_t *b;

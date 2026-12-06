@@ -21,6 +21,7 @@
 #include "../host/host64_crt.c"
 #include "../host/host64_user32.c"
 #include "../host/host64_ole.c"
+#include "../host/host64_files.c"
 #include <stdio.h>
 #include <windows.h>
 
@@ -75,6 +76,19 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
             code, ep->ExceptionRecord->NumberParameters > 1 && ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
             a - (unsigned long long)(uintptr_t)recomp_guest_base, a, t ? (unsigned long long)t->cpu->rip : 0ull,
             t ? (unsigned long long)t->cpu->rsp : 0ull, n_imports);
+    {
+        uint64_t hist[24];
+        int n = void_dispatch64_history(hist, 24);
+        fprintf(stderr, "[fault] last calls:");
+        for (int i = 0; i < n; i++) fprintf(stderr, " %llx", (unsigned long long)hist[i]);
+        fprintf(stderr, "\n");
+    }
+    if (t) {                                                   /* the guest's top stack words: return addresses for a leaf */
+        for (int i = 0; i < 6; i++) {
+            const uint64_t *w = (const uint64_t *)void_guest64_mapped(t->cpu->rsp + 8ull * i, 8);
+            if (w) fprintf(stderr, "[fault]   [rsp+%x] %llx\n", i * 8, (unsigned long long)*w);
+        }
+    }
     fflush(stderr);
     ExitProcess(3);
     return EXCEPTION_EXECUTE_HANDLER;
@@ -101,7 +115,14 @@ int main(int argc, char **argv) {
     void_crt64_register();
     void_user32_64_register();
     void_ole64_register();
+    void_files64_register();
     void_hle64_set_resolver(void_modules64_resolve);
+    {   /* the game as the guest sees it, backed by the install (RISEN_DIR) and a scratch profile (HOST64_DATA) */
+        const char *game = getenv("RISEN_DIR"), *data = getenv("HOST64_DATA");
+        void_files64_set_roots("C:\\Games\\Risen", game ? game : "C:/Program Files (x86)/Steam/steamapps/common/Risen",
+                              "C:\\Users\\player", data ? data : "h64_data");
+        void_files64_set_cwd("C:\\Games\\Risen\\bin");
+    }
 
     void_pe64_t pe[NMODS];
     uint64_t exe_entry = 0;
@@ -119,7 +140,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "load of %s failed: %s\n", mods[i].file, err); return 1;
         }
         free(buf);
-        void_modules64_add(mods[i].file, path, &pe[i], mods[i].exe);
+        { char gp[300]; snprintf(gp, sizeof gp, "C:\\Games\\Risen\\bin\\%s", mods[i].file); void_modules64_add(mods[i].file, gp, &pe[i], mods[i].exe); }
         if (pe[i].tls_rva && void_tls64_add_image(&pe[i])) { fprintf(stderr, "unusable TLS directory in %s\n", mods[i].file); return 1; }
         void_dispatch64_add(mods[i].table, *mods[i].tcount);
         if (mods[i].exe) exe_entry = pe[i].entry;

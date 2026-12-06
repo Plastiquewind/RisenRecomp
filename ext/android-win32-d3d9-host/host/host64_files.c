@@ -1,0 +1,803 @@
+/* Kernel objects and files for the 64-bit host: a handle table (files, events, mutexes), CreateFile/ReadFile/
+ * WriteFile/SetFilePointerEx, the path mapping from the guest's Windows paths to the host's folders, and the
+ * wait functions. The host runs one guest thread, so a wait that would have to block stops with a message instead.
+ *
+ * Paths: the guest sees the game at <guest root> (set by void_files64_set_roots); a path under it maps to the host
+ * folder of the game, one under the guest profile maps to the host's data folder, anything else is refused as
+ * not found. Matching ignores case and treats / and \ alike, as Windows does. */
+#include "host64.h"
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#define fseek64 _fseeki64
+#define ftell64 _ftelli64
+#define host_mkdir(p) _mkdir(p)
+#else
+#include <dirent.h>
+#include <sys/types.h>
+#include <unistd.h>
+#define fseek64 fseeko
+#define ftell64 ftello
+#define host_mkdir(p) mkdir((p), 0775)
+#endif
+
+#undef A0
+#undef A1
+#undef A2
+#undef A3
+#define A0(c) ((c)->rcx)
+#define A1(c) ((c)->rdx)
+#define A2(c) ((c)->r8)
+#define A3(c) ((c)->r9)
+#define FSTK(c, i) f_stack((c), (i))
+
+#define ERR_FILE_NOT_FOUND 2
+#define ERR_ACCESS_DENIED 5
+#define ERR_INVALID_HANDLE_ 6
+#define ERR_FILE_EXISTS 80
+#define ERR_INVALID_PARAM 87
+#define ERR_ALREADY_EXISTS 183
+#define INVALID_HANDLE ((uint64_t)-1)
+#define WAIT_OBJECT_0 0u
+#define WAIT_TIMEOUT_ 258u
+#define WAIT_FAILED_ 0xFFFFFFFFu
+#define INFINITE_ 0xFFFFFFFFu
+
+static uint64_t f_stack(CPU *c, int i) {
+    const uint64_t *p = (const uint64_t *)void_guest64_mapped(c->rsp + 8 + 8 * (uint64_t)i, 8);
+    return p ? *p : 0;
+}
+static void f_error(uint32_t e) { wr_gs32(TEB64_LAST_ERROR, e); }
+
+/* ---- paths ---- */
+static char g_guest_root[260] = "c:/games/game";   /* lower case, forward slashes, no trailing slash */
+static char g_guest_home[260] = "c:/users/player";
+static char g_host_root[1024] = ".";
+static char g_host_data[1024] = ".";
+static char g_cwd[260] = "c:/games/game";           /* the guest's current directory, same form (case kept as set) */
+
+static void norm_copy(char *out, size_t cap, const char *in, int lower) {
+    size_t n = 0;
+    for (; *in && n + 1 < cap; in++) {
+        char ch = *in == '\\' ? '/' : *in;
+        if (lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+        if (ch == '/' && n && out[n - 1] == '/') continue;
+        out[n++] = ch;
+    }
+    while (n > 1 && out[n - 1] == '/') n--;
+    out[n] = 0;
+}
+void void_files64_set_roots(const char *guest_root, const char *host_root, const char *guest_home, const char *host_data) {
+    norm_copy(g_guest_root, sizeof g_guest_root, guest_root, 1);
+    norm_copy(g_cwd, sizeof g_cwd, guest_root, 0);
+    norm_copy(g_guest_home, sizeof g_guest_home, guest_home, 1);
+    snprintf(g_host_root, sizeof g_host_root, "%s", host_root);
+    snprintf(g_host_data, sizeof g_host_data, "%s", host_data);
+}
+
+/* Collapse "." and ".." components of a normalised absolute path ("c:/a/b/../c" -> "c:/a/c"); ".." stops at the drive. */
+static void collapse(char *path) {
+    char out[700]; size_t n = 0;
+    const char *p = path;
+    if (p[0] && p[1] == ':') { out[n++] = *p++; out[n++] = *p++; }
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t len = (size_t)(e - p);
+        if (len == 1 && p[0] == '.') { /* skip */ }
+        else if (len == 2 && p[0] == '.' && p[1] == '.') { while (n > 2 && out[n - 1] != '/') n--; if (n > 2) n--; }
+        else if (n + len + 2 < sizeof out) { out[n++] = '/'; memcpy(out + n, p, len); n += len; }
+        p = e;
+    }
+    if (n == 2) out[n++] = '/';
+    out[n] = 0;
+    strcpy(path, out);
+}
+static int under(const char *lpath, const char *root) {   /* lower-cased path under lower-cased root, on a boundary */
+    size_t n = strlen(root);
+    return !strncmp(lpath, root, n) && (lpath[n] == 0 || lpath[n] == '/');
+}
+/* Case-insensitive lookup of each component below `base` on a case-sensitive host. */
+static void fold_into(char *host, size_t cap, const char *rest) {
+    size_t n = strlen(host);
+    while (*rest) {
+        while (*rest == '/') rest++;
+        if (!*rest) break;
+        char comp[256]; size_t k = 0;
+        while (*rest && *rest != '/' && k + 1 < sizeof comp) comp[k++] = *rest++;
+        comp[k] = 0;
+        char *cand = host + n;
+        snprintf(cand, cap - n, "/%s", comp);
+#ifndef _WIN32
+        struct stat st;
+        if (stat(host, &st)) {                               /* exact spelling missing: find a differently-cased one */
+            host[n] = 0;
+            DIR *d = opendir(host);
+            host[n] = '/';
+            if (d) {
+                struct dirent *e;
+                while ((e = readdir(d)) != NULL) {
+                    if (strlen(e->d_name) != k) continue;
+                    size_t i = 0;
+                    for (; i < k; i++) {
+                        char a = e->d_name[i], b = comp[i];
+                        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                        if (a != b) break;
+                    }
+                    if (i == k) { snprintf(cand, cap - n, "/%s", e->d_name); break; }
+                }
+                closedir(d);
+            }
+        }
+#endif
+        n += strlen(host + n);
+    }
+}
+/* Guest path (any case, \ or /, absolute or relative to the guest cwd) to a host path; 0 when outside both roots. */
+static int map_path(const char *guest, char *host, size_t cap) {
+    char full[600];
+    char tmp[600];
+    norm_copy(tmp, sizeof tmp, guest, 0);
+    if (tmp[0] && tmp[1] == ':') snprintf(full, sizeof full, "%s", tmp);
+    else if (tmp[0] == '/') snprintf(full, sizeof full, "%c:%s", g_cwd[0], tmp);
+    else snprintf(full, sizeof full, "%s/%s", g_cwd, tmp);
+    collapse(full);
+    char lower[600];
+    norm_copy(lower, sizeof lower, full, 1);
+    const char *rest;
+    if (under(lower, g_guest_root)) { snprintf(host, cap, "%s", g_host_root); rest = full + strlen(g_guest_root); }
+    else if (under(lower, g_guest_home)) { snprintf(host, cap, "%s", g_host_data); rest = full + strlen(g_guest_home); }
+    else return 0;
+    fold_into(host, cap, rest);
+    return 1;
+}
+void void_files64_set_cwd(const char *guest_dir) { norm_copy(g_cwd, sizeof g_cwd, guest_dir, 0); }
+static int path_ansi(uint64_t va, char *out, size_t cap) {
+    for (size_t i = 0; i + 1 < cap; i++) {
+        const char *p = (const char *)void_guest64_mapped(va + i, 1);
+        if (!p) return 0;
+        out[i] = *p;
+        if (!*p) return 1;
+    }
+    return 0;
+}
+static int path_wide(uint64_t va, char *out, size_t cap) {  /* UTF-16 to UTF-8 (BMP and surrogate pairs) */
+    size_t n = 0;
+    for (size_t i = 0;; i++) {
+        const uint16_t *p = (const uint16_t *)void_guest64_mapped(va + 2 * i, 2);
+        if (!p) return 0;
+        uint32_t u = *p;
+        if (u >= 0xD800 && u < 0xDC00) {
+            const uint16_t *q = (const uint16_t *)void_guest64_mapped(va + 2 * (i + 1), 2);
+            if (q && *q >= 0xDC00 && *q < 0xE000) { u = 0x10000 + ((u - 0xD800) << 10) + (*q - 0xDC00); i++; }
+        }
+        if (!u) { out[n] = 0; return 1; }
+        if (n + 5 >= cap) return 0;
+        if (u < 0x80) out[n++] = (char)u;
+        else if (u < 0x800) { out[n++] = (char)(0xC0 | (u >> 6)); out[n++] = (char)(0x80 | (u & 0x3F)); }
+        else if (u < 0x10000) { out[n++] = (char)(0xE0 | (u >> 12)); out[n++] = (char)(0x80 | ((u >> 6) & 0x3F)); out[n++] = (char)(0x80 | (u & 0x3F)); }
+        else { out[n++] = (char)(0xF0 | (u >> 18)); out[n++] = (char)(0x80 | ((u >> 12) & 0x3F)); out[n++] = (char)(0x80 | ((u >> 6) & 0x3F)); out[n++] = (char)(0x80 | (u & 0x3F)); }
+    }
+}
+
+/* ---- handle table ---- */
+enum { OBJ_NONE, OBJ_FILE, OBJ_EVENT, OBJ_MUTEX, OBJ_FIND, OBJ_MAP };
+typedef struct {
+    int type;
+    FILE *f;                    /* file */
+    int manual, signaled;       /* event */
+    uint32_t owner_count;       /* mutex: recursion count of the one guest thread */
+    char **names;               /* find: matching entry names, in directory order */
+    int nnames, next;
+    uint64_t map_file;          /* mapping: the file handle it views (kept open by the guest) */
+    uint64_t map_size;
+    char dir[1024];             /* find: the host folder they are in */
+} obj_t;
+#define MAX_OBJ 1024
+#define OBJ_BASE 0x100u
+static obj_t g_obj[MAX_OBJ];
+
+static uint64_t obj_new(int type, FILE *f) {
+    for (int i = 0; i < MAX_OBJ; i++)
+        if (g_obj[i].type == OBJ_NONE) {
+            memset(&g_obj[i], 0, sizeof g_obj[i]);
+            g_obj[i].type = type; g_obj[i].f = f;
+            return OBJ_BASE + 4ull * (uint64_t)i;
+        }
+    f_error(4);                                              /* ERROR_TOO_MANY_OPEN_FILES */
+    return 0;
+}
+static obj_t *obj_get(uint64_t h) {
+    if (h < OBJ_BASE || (h - OBJ_BASE) % 4) return NULL;
+    uint64_t i = (h - OBJ_BASE) / 4;
+    return i < MAX_OBJ && g_obj[i].type ? &g_obj[i] : NULL;
+}
+static int is_stdh(uint64_t h) { return h == 0x10 || h == 0x14 || h == 0x18; }
+
+static void f_CloseHandle(CPU *c) {
+    if (is_stdh(A0(c))) { c->rax = 1; return; }
+    obj_t *o = obj_get(A0(c));
+    if (!o) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    if (o->f) fclose(o->f);
+    for (int i = 0; i < o->nnames; i++) free(o->names[i]);
+    free(o->names);
+    o->type = OBJ_NONE;
+    c->rax = 1;
+}
+static void f_GetFileType(CPU *c) {                          /* 1 disk, 3 pipe (the std handles), 0 unknown */
+    if (is_stdh(A0(c))) { c->rax = 3; return; }
+    obj_t *o = obj_get(A0(c));
+    if (o && o->type == OBJ_FILE) { c->rax = 1; return; }
+    f_error(ERR_INVALID_HANDLE_);
+    c->rax = 0;
+}
+static void f_WriteFile(CPU *c) {
+    uint64_t h = A0(c), buf = A1(c), n = (uint32_t)A2(c), written = A3(c);
+    FILE *out = h == 0x14 ? stdout : h == 0x18 ? stderr : NULL;
+    obj_t *o = out ? NULL : obj_get(h);
+    if (!out && !(o && o->type == OBJ_FILE)) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    const void *p = n ? void_guest64_mapped(buf, n) : (const void *)"";
+    if (!p) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    size_t w = fwrite(p, 1, (size_t)n, out ? out : o->f);
+    uint32_t *wp = written ? (uint32_t *)void_guest64_mapped(written, 4) : NULL;
+    if (wp) *wp = (uint32_t)w;
+    c->rax = w == n;
+    if (w != n) f_error(112);                                /* ERROR_DISK_FULL */
+}
+static void f_ReadFile(CPU *c) {
+    uint64_t h = A0(c), buf = A1(c), n = (uint32_t)A2(c), got = A3(c);
+    obj_t *o = obj_get(h);
+    if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    void *p = n ? void_guest64_mapped(buf, n) : (void *)"";
+    if (!p) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    size_t r = n ? fread(p, 1, (size_t)n, o->f) : 0;
+    uint32_t *gp = got ? (uint32_t *)void_guest64_mapped(got, 4) : NULL;
+    if (gp) *gp = (uint32_t)r;
+    c->rax = 1;                                              /* a short read at the end is success with fewer bytes */
+}
+static void f_FlushFileBuffers(CPU *c) {
+    if (is_stdh(A0(c))) { fflush(NULL); c->rax = 1; return; }
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    fflush(o->f);
+    c->rax = 1;
+}
+static void f_SetFilePointerEx(CPU *c) {                     /* h, distance (signed 64), new position out, method */
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FILE || A3(c) > 2) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    if (fseek64(o->f, (int64_t)A1(c), A3(c) == 0 ? SEEK_SET : A3(c) == 1 ? SEEK_CUR : SEEK_END)) { f_error(131); c->rax = 0; return; }
+    int64_t *np = A2(c) ? (int64_t *)void_guest64_mapped(A2(c), 8) : NULL;
+    if (np) *np = ftell64(o->f);
+    c->rax = 1;
+}
+static void f_GetFileSizeEx(CPU *c) {
+    obj_t *o = obj_get(A0(c));
+    int64_t *sz = (int64_t *)void_guest64_mapped(A1(c), 8);
+    if (!o || o->type != OBJ_FILE || !sz) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    int64_t here = ftell64(o->f);
+    fseek64(o->f, 0, SEEK_END);
+    *sz = ftell64(o->f);
+    fseek64(o->f, here, SEEK_SET);
+    c->rax = 1;
+}
+static void f_SetEndOfFile(CPU *c) {
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    fflush(o->f);
+#ifdef _WIN32
+    extern int _chsize_s(int, long long);
+    c->rax = _chsize_s(_fileno(o->f), ftell64(o->f)) == 0;
+#else
+    c->rax = ftruncate(fileno(o->f), (off_t)ftell64(o->f)) == 0;
+#endif
+}
+static void f_GetFileTime(CPU *c) {                          /* creation, access, write: all report the same moment */
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    uint64_t ft = ((uint64_t)time(NULL) + 11644473600ull) * 10000000ull;
+    for (int i = 1; i <= 3; i++) { uint64_t *p = A0(c) && (i == 1 ? A1(c) : i == 2 ? A2(c) : A3(c)) ? (uint64_t *)void_guest64_mapped(i == 1 ? A1(c) : i == 2 ? A2(c) : A3(c), 8) : NULL; if (p) *p = ft; }
+    c->rax = 1;
+}
+static void f_SetFileTime(CPU *c) { c->rax = obj_get(A0(c)) != NULL; }
+
+static int exists(const char *host) { struct stat st; return stat(host, &st) == 0; }
+static int is_dir(const char *host) { struct stat st; return stat(host, &st) == 0 && (st.st_mode & S_IFDIR); }
+
+static uint64_t create_file_impl(const char *guest, uint32_t access, uint32_t disp);
+static uint64_t create_file(const char *guest, uint32_t access, uint32_t disp) {
+    uint64_t h = create_file_impl(guest, access, disp);
+    if (getenv("HOST64_TRACE_FILES")) fprintf(stderr, "[file] open %s access %x disp %u -> %s\n", guest, access, disp, h == INVALID_HANDLE ? "FAILED" : "ok");
+    return h;
+}
+static uint64_t create_file_impl(const char *guest, uint32_t access, uint32_t disp) {
+    char host[1500];
+    if (!map_path(guest, host, sizeof host)) { f_error(3); return INVALID_HANDLE; }   /* ERROR_PATH_NOT_FOUND */
+    int writes = (access & 0x40000000u) != 0;
+    int there = exists(host);
+    if (there && is_dir(host)) { f_error(ERR_ACCESS_DENIED); return INVALID_HANDLE; }
+    const char *mode;
+    switch (disp) {
+    case 1: if (there) { f_error(ERR_FILE_EXISTS); return INVALID_HANDLE; } mode = "w+b"; break;           /* CREATE_NEW */
+    case 2: mode = "w+b"; if (there) f_error(ERR_ALREADY_EXISTS); break;                                   /* CREATE_ALWAYS */
+    case 3: if (!there) { f_error(ERR_FILE_NOT_FOUND); return INVALID_HANDLE; } mode = writes ? "r+b" : "rb"; break;
+    case 4: mode = there ? (writes ? "r+b" : "rb") : "w+b"; if (there) f_error(ERR_ALREADY_EXISTS); break; /* OPEN_ALWAYS */
+    case 5: if (!there) { f_error(ERR_FILE_NOT_FOUND); return INVALID_HANDLE; } mode = "w+b"; break;       /* TRUNCATE_EXISTING */
+    default: f_error(ERR_INVALID_PARAM); return INVALID_HANDLE;
+    }
+    FILE *f = fopen(host, mode);
+    if (!f) { f_error(there ? ERR_ACCESS_DENIED : 3); return INVALID_HANDLE; }
+    uint64_t h = obj_new(OBJ_FILE, f);
+    if (!h) { fclose(f); return INVALID_HANDLE; }
+    return h;
+}
+static void f_CreateFileW(CPU *c) {                          /* name, access, share, security, disposition(4), flags, template */
+    char g[600];
+    if (!path_wide(A0(c), g, sizeof g)) { f_error(ERR_INVALID_PARAM); c->rax = INVALID_HANDLE; return; }
+    c->rax = create_file(g, (uint32_t)A1(c), (uint32_t)FSTK(c, 4));
+}
+static void f_CreateFileA(CPU *c) {
+    char g[600];
+    if (!path_ansi(A0(c), g, sizeof g)) { f_error(ERR_INVALID_PARAM); c->rax = INVALID_HANDLE; return; }
+    c->rax = create_file(g, (uint32_t)A1(c), (uint32_t)FSTK(c, 4));
+}
+
+static void f_GetFileInformationByHandle(CPU *c) {           /* BY_HANDLE_FILE_INFORMATION, 52 bytes */
+    obj_t *o = obj_get(A0(c));
+    uint8_t *p = (uint8_t *)void_guest64_mapped(A1(c), 52);
+    if (!o || o->type != OBJ_FILE || !p) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    int64_t here = ftell64(o->f);
+    fseek64(o->f, 0, SEEK_END);
+    uint64_t size = (uint64_t)ftell64(o->f);
+    fseek64(o->f, here, SEEK_SET);
+    memset(p, 0, 52);
+    uint32_t attr = 0x80, links = 1, hi = (uint32_t)(size >> 32), lo = (uint32_t)size;
+    uint64_t ft = ((uint64_t)time(NULL) + 11644473600ull) * 10000000ull;
+    memcpy(p, &attr, 4); memcpy(p + 4, &ft, 8); memcpy(p + 12, &ft, 8); memcpy(p + 20, &ft, 8);
+    memcpy(p + 32, &hi, 4); memcpy(p + 36, &lo, 4); memcpy(p + 40, &links, 4);
+    c->rax = 1;
+}
+
+/* A file mapping is a read-only copy: the view is guest memory filled from the file when it is mapped. */
+static void f_CreateFileMappingA(CPU *c) {                   /* file, security, protect, size high, size low(stack 4), name */
+    obj_t *f = obj_get(A0(c));
+    if (!f || f->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    int64_t here = ftell64(f->f);
+    fseek64(f->f, 0, SEEK_END);
+    uint64_t size = (uint64_t)ftell64(f->f);
+    fseek64(f->f, here, SEEK_SET);
+    uint64_t want = ((uint64_t)(uint32_t)A3(c) << 32) | (uint32_t)FSTK(c, 4);
+    uint64_t h = obj_new(OBJ_MAP, NULL);
+    if (!h) { c->rax = 0; return; }
+    obj_t *m = obj_get(h);
+    m->map_file = A0(c); m->map_size = want ? want : size;
+    c->rax = h;
+}
+static void f_MapViewOfFile(CPU *c) {                        /* mapping, access, offset high, offset low, bytes (stack 4) */
+    obj_t *m = obj_get(A0(c));
+    if (!m || m->type != OBJ_MAP) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    obj_t *f = obj_get(m->map_file);
+    uint64_t off = ((uint64_t)(uint32_t)A2(c) << 32) | (uint32_t)A3(c), bytes = FSTK(c, 4);
+    if (!f || f->type != OBJ_FILE || off > m->map_size) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    if (!bytes || off + bytes > m->map_size) bytes = m->map_size - off;
+    uint64_t va = void_vm64_alloc(bytes ? bytes : 1, 0x10000, VOID64_PROT_READ | VOID64_PROT_WRITE);
+    uint8_t *dst = va ? (uint8_t *)void_guest64_mapped(va, bytes ? bytes : 1) : NULL;
+    if (!dst) { f_error(8); c->rax = 0; return; }
+    int64_t here = ftell64(f->f);
+    fseek64(f->f, (int64_t)off, SEEK_SET);
+    size_t got = bytes ? fread(dst, 1, (size_t)bytes, f->f) : 0;
+    (void)got;
+    fseek64(f->f, here, SEEK_SET);
+    c->rax = va;
+}
+static void f_UnmapViewOfFile(CPU *c) { c->rax = void_vm64_free(A0(c)) == 0; if (!c->rax) f_error(ERR_INVALID_PARAM); }
+
+/* ---- file system queries and changes ---- */
+static void f_GetFileAttributesA(CPU *c) {
+    char g[600], host[1500];
+    if (!path_ansi(A0(c), g, sizeof g) || !map_path(g, host, sizeof host) || !exists(host)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
+    c->rax = is_dir(host) ? 0x10u : 0x80u;
+}
+static void f_SetFileAttributesA(CPU *c) { c->rax = 1; }
+static void f_CreateDirectory(CPU *c, int wide) {
+    char g[600], host[1500];
+    if (!(wide ? path_wide(A0(c), g, sizeof g) : path_ansi(A0(c), g, sizeof g)) || !map_path(g, host, sizeof host)) { f_error(3); c->rax = 0; return; }
+    if (exists(host)) { f_error(ERR_ALREADY_EXISTS); c->rax = 0; return; }
+    if (host_mkdir(host)) { f_error(3); c->rax = 0; return; }
+    c->rax = 1;
+}
+static void f_CreateDirectoryA(CPU *c) { f_CreateDirectory(c, 0); }
+static void f_CreateDirectoryW(CPU *c) { f_CreateDirectory(c, 1); }
+static void f_DeleteFileA(CPU *c) {
+    char g[600], host[1500];
+    if (!path_ansi(A0(c), g, sizeof g) || !map_path(g, host, sizeof host) || !exists(host) || is_dir(host)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0; return; }
+    c->rax = remove(host) == 0;
+    if (!c->rax) f_error(ERR_ACCESS_DENIED);
+}
+static void f_RemoveDirectoryA(CPU *c) {
+    char g[600], host[1500];
+    if (!path_ansi(A0(c), g, sizeof g) || !map_path(g, host, sizeof host) || !is_dir(host)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0; return; }
+    c->rax = remove(host) == 0;
+    if (!c->rax) f_error(145);                               /* ERROR_DIR_NOT_EMPTY */
+}
+static void f_MoveFileExA(CPU *c) {
+    char a[600], b[600], ha[1500], hb[1500];
+    if (!path_ansi(A0(c), a, sizeof a) || !path_ansi(A1(c), b, sizeof b) || !map_path(a, ha, sizeof ha) || !map_path(b, hb, sizeof hb) || !exists(ha)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0; return; }
+    if (exists(hb)) { if (!(A2(c) & 1)) { f_error(ERR_ALREADY_EXISTS); c->rax = 0; return; } remove(hb); }   /* MOVEFILE_REPLACE_EXISTING */
+    c->rax = rename(ha, hb) == 0;
+    if (!c->rax) f_error(ERR_ACCESS_DENIED);
+}
+static void f_CopyFileA(CPU *c) {
+    char a[600], b[600], ha[1500], hb[1500];
+    if (!path_ansi(A0(c), a, sizeof a) || !path_ansi(A1(c), b, sizeof b) || !map_path(a, ha, sizeof ha) || !map_path(b, hb, sizeof hb) || !exists(ha)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0; return; }
+    if ((uint32_t)A2(c) && exists(hb)) { f_error(ERR_FILE_EXISTS); c->rax = 0; return; }   /* bFailIfExists */
+    FILE *in = fopen(ha, "rb"), *out = in ? fopen(hb, "wb") : NULL;
+    if (!in || !out) { if (in) fclose(in); f_error(ERR_ACCESS_DENIED); c->rax = 0; return; }
+    char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+    fclose(in); fclose(out);
+    c->rax = 1;
+}
+static void to_guest_cwd(char *out, size_t cap) {            /* the cwd with backslashes, as Windows reports it */
+    size_t i = 0;
+    for (; g_cwd[i] && i + 1 < cap; i++) out[i] = g_cwd[i] == '/' ? '\\' : g_cwd[i];
+    out[i] = 0;
+}
+static void f_GetCurrentDirectoryA(CPU *c) {
+    char d[300]; to_guest_cwd(d, sizeof d);
+    size_t n = strlen(d), cap = (uint32_t)A0(c);
+    if (cap <= n) { c->rax = n + 1; return; }                /* too small: the size needed including the terminator */
+    char *o = (char *)void_guest64_mapped(A1(c), n + 1);
+    if (!o) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    memcpy(o, d, n + 1);
+    c->rax = n;
+}
+static void f_GetCurrentDirectoryW(CPU *c) {
+    char d[300]; to_guest_cwd(d, sizeof d);
+    size_t n = strlen(d), cap = (uint32_t)A0(c);
+    if (cap <= n) { c->rax = n + 1; return; }
+    uint16_t *o = (uint16_t *)void_guest64_mapped(A1(c), 2 * (n + 1));
+    if (!o) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    for (size_t i = 0; i <= n; i++) o[i] = (uint8_t)d[i];
+    c->rax = n;
+}
+static void f_SetCurrentDirectoryA(CPU *c) {
+    char g[600], host[1500];
+    if (!path_ansi(A0(c), g, sizeof g) || !map_path(g, host, sizeof host) || !is_dir(host)) { f_error(3); c->rax = 0; return; }
+    char tmp[600], full[600];
+    norm_copy(tmp, sizeof tmp, g, 0);
+    if (tmp[0] && tmp[1] == ':') snprintf(full, sizeof full, "%s", tmp);
+    else snprintf(full, sizeof full, "%s/%s", g_cwd, tmp);
+    norm_copy(g_cwd, sizeof g_cwd, full, 0);
+    c->rax = 1;
+}
+static void f_GetFullPathNameW(CPU *c) {                     /* name, size, buffer, file part out */
+    char g[600];
+    if (!path_wide(A0(c), g, sizeof g)) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    char tmp[600], full[900];
+    norm_copy(tmp, sizeof tmp, g, 0);
+    if (tmp[0] && tmp[1] == ':') snprintf(full, sizeof full, "%s", tmp);
+    else snprintf(full, sizeof full, "%s/%s", g_cwd, tmp);
+    for (char *p = full; *p; p++) if (*p == '/') *p = '\\';
+    size_t n = strlen(full), cap = (uint32_t)A1(c);
+    if (cap <= n) { c->rax = n + 1; return; }
+    uint16_t *o = (uint16_t *)void_guest64_mapped(A2(c), 2 * (n + 1));
+    if (!o) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    size_t last = 0;
+    for (size_t i = 0; i <= n; i++) { o[i] = (uint8_t)full[i]; if (full[i] == '\\') last = i + 1; }
+    uint64_t *fp = A3(c) ? (uint64_t *)void_guest64_mapped(A3(c), 8) : NULL;
+    if (fp) *fp = A2(c) + 2 * last;
+    c->rax = n;
+}
+static void f_GetDriveTypeW(CPU *c) { c->rax = 3; }          /* DRIVE_FIXED */
+
+/* ---- FindFirstFile / FindNextFile / FindClose: the matching names are listed when the search starts ---- */
+static int wild(const char *pat, const char *name) {         /* * and ?, ignoring case */
+    for (; *pat; pat++, name++) {
+        if (*pat == '*') { while (pat[1] == '*') pat++; for (const char *n = name;; n++) { if (wild(pat + 1, n)) return 1; if (!*n) return 0; } }
+        char a = *pat, b = *name;
+        if (!b) return 0;
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != '?' && a != b) return 0;
+    }
+    return !*name;
+}
+static char *dup_str(const char *x) { size_t n = strlen(x) + 1; char *r = (char *)malloc(n); if (r) memcpy(r, x, n); return r; }
+static int list_dir(const char *host, const char *pat, char ***out, int *count) {
+    char **v = NULL; int n = 0, cap = 0;
+#ifdef _WIN32
+    struct _finddata_t fd; char glob[1100];
+    snprintf(glob, sizeof glob, "%s/*", host);
+    intptr_t h = _findfirst(glob, &fd);
+    if (h == -1) return 0;
+    do {
+        if (!wild(pat, fd.name)) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 64; v = (char **)realloc(v, (size_t)cap * sizeof *v); }
+        v[n++] = dup_str(fd.name);
+    } while (_findnext(h, &fd) == 0);
+    _findclose(h);
+#else
+    DIR *d = opendir(host);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!wild(pat, e->d_name)) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 64; v = (char **)realloc(v, (size_t)cap * sizeof *v); }
+        v[n++] = dup_str(e->d_name);
+    }
+    closedir(d);
+#endif
+    *out = v; *count = n;
+    return 1;
+}
+static void fill_find(const obj_t *o, uint64_t dst, int wide) {
+    const char *name = o->names[o->next - 1];
+    uint8_t *p = (uint8_t *)void_guest64_mapped(dst, wide ? 592 : 320);
+    if (!p) return;
+    memset(p, 0, wide ? 592 : 320);
+    char full[1500]; struct stat st;
+    snprintf(full, sizeof full, "%s/%s", o->dir, name);
+    uint32_t attr = 0x80; uint64_t size = 0, ft = ((uint64_t)time(NULL) + 11644473600ull) * 10000000ull;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) attr = 0x10;
+    else if (!stat(full, &st)) {
+        if (st.st_mode & S_IFDIR) attr = 0x10; else size = (uint64_t)st.st_size;
+        ft = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
+    }
+    uint32_t hi = (uint32_t)(size >> 32), lo = (uint32_t)size;
+    memcpy(p, &attr, 4); memcpy(p + 4, &ft, 8); memcpy(p + 12, &ft, 8); memcpy(p + 20, &ft, 8);
+    memcpy(p + 28, &hi, 4); memcpy(p + 32, &lo, 4);
+    size_t n = strlen(name); if (n > 259) n = 259;
+    for (size_t i = 0; i < n; i++) { if (wide) p[44 + 2 * i] = (uint8_t)name[i]; else p[44 + i] = (uint8_t)name[i]; }   /* names are taken as Latin-1 */
+}
+static void find_first(CPU *c, int wide) {                   /* pattern, data (FindFirstFileEx: same slots) */
+    char g[600], host[1500];
+    if (!(wide ? path_wide(A0(c), g, sizeof g) : path_ansi(A0(c), g, sizeof g))) { f_error(ERR_INVALID_PARAM); c->rax = INVALID_HANDLE; return; }
+    char tmp[600]; norm_copy(tmp, sizeof tmp, g, 0);
+    char *slash = strrchr(tmp, '/');
+    char dirpart[600], pat[300];
+    if (slash) { *slash = 0; snprintf(pat, sizeof pat, "%s", slash + 1); snprintf(dirpart, sizeof dirpart, "%s", tmp[0] ? tmp : "/"); }
+    else { snprintf(pat, sizeof pat, "%s", tmp); snprintf(dirpart, sizeof dirpart, "."); }
+    if (!strcmp(dirpart, ".")) snprintf(dirpart, sizeof dirpart, "%s", g_cwd);
+    if (!map_path(dirpart, host, sizeof host) || !is_dir(host)) { f_error(3); c->rax = INVALID_HANDLE; return; }
+    char **names = NULL; int n = 0;
+    if (!list_dir(host, pat, &names, &n) || n == 0) { free(names); f_error(ERR_FILE_NOT_FOUND); c->rax = INVALID_HANDLE; return; }
+    uint64_t h = obj_new(OBJ_FIND, NULL);
+    if (!h) { for (int i = 0; i < n; i++) free(names[i]); free(names); c->rax = INVALID_HANDLE; return; }
+    obj_t *o = obj_get(h);
+    o->names = names; o->nnames = n; o->next = 1;
+    snprintf(o->dir, sizeof o->dir, "%s", host);
+    fill_find(o, A1(c) , wide);
+    c->rax = h;
+}
+static void f_FindFirstFileA(CPU *c) { find_first(c, 0); }
+static void f_FindFirstFileExW(CPU *c) { CPU t = *c; t.rdx = A2(c); find_first(&t, 1); c->rax = t.rax; }
+static void find_next(CPU *c, int wide) {
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FIND) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    if (o->next >= o->nnames) { f_error(18); c->rax = 0; return; }      /* ERROR_NO_MORE_FILES */
+    o->next++;
+    fill_find(o, A1(c), wide);
+    c->rax = 1;
+}
+static void f_FindNextFileA(CPU *c) { find_next(c, 0); }
+static void f_FindNextFileW(CPU *c) { find_next(c, 1); }
+static void f_FindClose(CPU *c) {
+    obj_t *o = obj_get(A0(c));
+    if (!o || o->type != OBJ_FIND) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    CPU t = *c; f_CloseHandle(&t);
+    c->rax = 1;
+}
+
+/* ---- events, mutexes, waits ---- */
+static void make_event(CPU *c, uint32_t manual, uint32_t initial) {
+    uint64_t h = obj_new(OBJ_EVENT, NULL);
+    if (h) { obj_t *o = obj_get(h); o->manual = manual != 0; o->signaled = initial != 0; }
+    c->rax = h;
+}
+static void f_CreateEvent(CPU *c) { make_event(c, (uint32_t)A1(c), (uint32_t)A2(c)); }   /* security, manual, initial, name */
+static void f_SetEvent(CPU *c) { obj_t *o = obj_get(A0(c)); if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; } o->signaled = 1; c->rax = 1; }
+static void f_ResetEvent(CPU *c) { obj_t *o = obj_get(A0(c)); if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; } o->signaled = 0; c->rax = 1; }
+static void f_CreateMutexA(CPU *c) {                         /* security, initial owner, name */
+    uint64_t h = obj_new(OBJ_MUTEX, NULL);
+    if (h && (uint32_t)A1(c)) obj_get(h)->owner_count = 1;
+    c->rax = h;
+}
+/* The one guest thread can always take a free or its own mutex and a signalled event; an unsignalled wait that
+ * would last stops the host, since nothing else could ever signal it. */
+static uint32_t wait_one(uint64_t h, uint32_t ms) {
+    obj_t *o = obj_get(h);
+    if (!o || o->type == OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); return WAIT_FAILED_; }
+    if (o->type == OBJ_MUTEX) { o->owner_count++; return WAIT_OBJECT_0; }
+    if (o->signaled) { if (!o->manual) o->signaled = 0; return WAIT_OBJECT_0; }
+    if (ms != INFINITE_ && ms == 0) return WAIT_TIMEOUT_;
+    if (ms != INFINITE_) return WAIT_TIMEOUT_;               /* a finite wait on a lone thread times out */
+    void_host64_fatal("WaitForSingleObject on an unsignalled event would block forever (threads are not implemented yet)");
+    return WAIT_FAILED_;
+}
+static void f_WaitForSingleObject(CPU *c) { c->rax = wait_one(A0(c), (uint32_t)A1(c)); }
+static void f_WaitForMultipleObjects(CPU *c) {               /* count, handles, wait all, ms */
+    uint32_t n = (uint32_t)A0(c), all = (uint32_t)A2(c), ms = (uint32_t)A3(c);
+    const uint64_t *hs = n && n <= 64 ? (const uint64_t *)void_guest64_mapped(A1(c), 8ull * n) : NULL;
+    if (!hs) { f_error(ERR_INVALID_PARAM); c->rax = WAIT_FAILED_; return; }
+    if (all) {
+        for (uint32_t i = 0; i < n; i++) { obj_t *o = obj_get(hs[i]); if (o && o->type == OBJ_EVENT && !o->signaled) { c->rax = wait_one(hs[i], ms); return; } }
+        for (uint32_t i = 0; i < n; i++) wait_one(hs[i], ms);
+        c->rax = WAIT_OBJECT_0;
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) { obj_t *o = obj_get(hs[i]); if (o && (o->type == OBJ_MUTEX || o->signaled)) { c->rax = wait_one(hs[i], ms) == WAIT_OBJECT_0 ? WAIT_OBJECT_0 + i : WAIT_FAILED_; return; } }
+    c->rax = wait_one(hs[0], ms);                            /* nothing ready: timeout or stop, as for one handle */
+}
+
+/* ---- time and small queries ---- */
+static void f_GetSystemTime(CPU *c) {                        /* SYSTEMTIME: 8 words */
+    uint16_t *p = (uint16_t *)void_guest64_mapped(A0(c), 16);
+    if (!p) return;
+    time_t t = time(NULL);
+    struct tm *g = gmtime(&t);
+    if (!g) return;
+    p[0] = (uint16_t)(g->tm_year + 1900); p[1] = (uint16_t)(g->tm_mon + 1); p[2] = (uint16_t)g->tm_wday; p[3] = (uint16_t)g->tm_mday;
+    p[4] = (uint16_t)g->tm_hour; p[5] = (uint16_t)g->tm_min; p[6] = (uint16_t)g->tm_sec; p[7] = 0;
+}
+/* ---- FILETIME (100 ns since 1601-01-01 UTC) and SYSTEMTIME; the guest's local time is UTC ---- */
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+static void civil_from_days(int64_t z, int *y, unsigned *m, unsigned *d) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yy = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp < 10 ? mp + 3 : mp - 9;
+    *y = (int)(yy + (*m <= 2));
+}
+static void f_SystemTimeToFileTime(CPU *c) {
+    const uint16_t *st = (const uint16_t *)void_guest64_mapped(A0(c), 16);
+    uint64_t *ft = (uint64_t *)void_guest64_mapped(A1(c), 8);
+    if (!st || !ft || st[1] < 1 || st[1] > 12 || st[3] < 1 || st[3] > 31 || st[4] > 23 || st[5] > 59 || st[6] > 59) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    int64_t days = days_from_civil(st[0], st[1], st[3]) + 134774;          /* 1601-01-01 is 134774 days before 1970 */
+    *ft = ((uint64_t)days * 86400ull + st[4] * 3600ull + st[5] * 60ull + st[6]) * 10000000ull + st[7] * 10000ull;
+    c->rax = 1;
+}
+static void f_FileTimeToSystemTime(CPU *c) {
+    const uint64_t *ft = (const uint64_t *)void_guest64_mapped(A0(c), 8);
+    uint16_t *st = (uint16_t *)void_guest64_mapped(A1(c), 16);
+    if (!ft || !st || *ft >> 63) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    uint64_t ms = *ft / 10000, secs = ms / 1000, days = secs / 86400;
+    int y; unsigned m, d;
+    civil_from_days((int64_t)days - 134774, &y, &m, &d);
+    st[0] = (uint16_t)y; st[1] = (uint16_t)m; st[2] = (uint16_t)((days + 1) % 7); st[3] = (uint16_t)d;   /* 1601-01-01 was a Monday */
+    st[4] = (uint16_t)(secs % 86400 / 3600); st[5] = (uint16_t)(secs % 3600 / 60); st[6] = (uint16_t)(secs % 60); st[7] = (uint16_t)(ms % 1000);
+    c->rax = 1;
+}
+static void f_FileTimeToLocalFileTime(CPU *c) {
+    const uint64_t *in = (const uint64_t *)void_guest64_mapped(A0(c), 8);
+    uint64_t *out = (uint64_t *)void_guest64_mapped(A1(c), 8);
+    if (!in || !out) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    *out = *in;
+    c->rax = 1;
+}
+static void f_CompareFileTime(CPU *c) {
+    const uint64_t *a = (const uint64_t *)void_guest64_mapped(A0(c), 8), *b = (const uint64_t *)void_guest64_mapped(A1(c), 8);
+    c->rax = (a && b) ? (uint64_t)(int64_t)(*a < *b ? -1 : *a > *b) : 0;
+}
+static void f_GetTimeZoneInformation(CPU *c) {               /* TIME_ZONE_INFORMATION is 172 bytes; UTC, no daylight time */
+    uint8_t *p = (uint8_t *)void_guest64_mapped(A0(c), 172);
+    if (!p) { f_error(ERR_INVALID_PARAM); c->rax = 0xFFFFFFFFu; return; }
+    memset(p, 0, 172);
+    static const char utc[] = "UTC";
+    for (int i = 0; i < 4; i++) { p[4 + 2 * i] = (uint8_t)utc[i]; p[88 + 2 * i] = (uint8_t)utc[i]; }
+    c->rax = 0;                                              /* TIME_ZONE_ID_UNKNOWN */
+}
+/* GetDateFormat / GetTimeFormat: one fixed numeric layout whatever the format string asks for. */
+static void put_text(CPU *c, uint64_t buf, uint32_t cap, const char *text, int wide) {
+    size_t n = strlen(text);
+    if (!cap) { c->rax = n + 1; return; }
+    if (cap <= n) { f_error(122); c->rax = 0; return; }
+    void *d = void_guest64_mapped(buf, (wide ? 2 : 1) * (n + 1));
+    if (!d) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    for (size_t i = 0; i <= n; i++) { if (wide) ((uint16_t *)d)[i] = (uint8_t)text[i]; else ((char *)d)[i] = text[i]; }
+    c->rax = n + 1;
+}
+static void format_time(CPU *c, int date, int wide) {        /* locale, flags, SYSTEMTIME* (null: now), format, buffer, size */
+    const uint16_t *st = A2(c) ? (const uint16_t *)void_guest64_mapped(A2(c), 16) : NULL;
+    uint16_t now[8];
+    if (!st) {
+        time_t t = time(NULL); struct tm *g = gmtime(&t);
+        memset(now, 0, sizeof now);
+        if (g) { now[0] = (uint16_t)(g->tm_year + 1900); now[1] = (uint16_t)(g->tm_mon + 1); now[3] = (uint16_t)g->tm_mday; now[4] = (uint16_t)g->tm_hour; now[5] = (uint16_t)g->tm_min; now[6] = (uint16_t)g->tm_sec; }
+        st = now;
+    }
+    char text[40];
+    if (date) snprintf(text, sizeof text, "%02u/%02u/%04u", st[1], st[3], st[0]);
+    else snprintf(text, sizeof text, "%02u:%02u:%02u", st[4], st[5], st[6]);
+    put_text(c, FSTK(c, 4), (uint32_t)FSTK(c, 5), text, wide);
+}
+static void f_GetDateFormatA(CPU *c) { format_time(c, 1, 0); }
+static void f_GetDateFormatW(CPU *c) { format_time(c, 1, 1); }
+static void f_GetTimeFormatA(CPU *c) { format_time(c, 0, 0); }
+static void f_GetVersionExA(CPU *c) {                        /* OSVERSIONINFOA: Windows 10 */
+    uint8_t *p = (uint8_t *)void_guest64_mapped(A0(c), 148);
+    if (!p) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
+    memset(p + 4, 0, 144);
+    uint32_t v[4] = { 10, 0, 19045, 2 };
+    memcpy(p + 4, v, 16);
+    c->rax = 1;
+}
+static void f_GlobalMemoryStatus(CPU *c) {                   /* MEMORYSTATUS on x64: two dwords then six SIZE_T */
+    uint8_t *p = (uint8_t *)void_guest64_mapped(A0(c), 56);
+    if (!p) return;
+    memset(p, 0, 56);
+    uint32_t len = 56, load = 40; memcpy(p, &len, 4); memcpy(p + 4, &load, 4);
+    uint64_t v[6] = { 8ull << 30, 5ull << 30, 16ull << 30, 10ull << 30, 8ull << 30, 6ull << 30 };
+    memcpy(p + 8, v, 48);
+}
+static void f_GetComputerNameA(CPU *c) {
+    uint32_t *len = (uint32_t *)void_guest64_mapped(A1(c), 4);
+    char *d = len ? (char *)void_guest64_mapped(A0(c), *len) : NULL;
+    if (!d || *len < 7) { if (len) *len = 7; f_error(111); c->rax = 0; return; }   /* ERROR_BUFFER_OVERFLOW */
+    memcpy(d, "PLAYER", 7);
+    *len = 6;
+    c->rax = 1;
+}
+static void f_MulDiv(CPU *c) {
+    int32_t d = (int32_t)A2(c);
+    if (!d) { c->rax = (uint32_t)-1; return; }
+    int64_t v = (int64_t)(int32_t)A0(c) * (int32_t)A1(c);
+    int64_t r = (v + (v < 0 ? -(int64_t)(d < 0 ? -d : d) / 2 : (int64_t)(d < 0 ? -d : d) / 2)) / d;
+    c->rax = (uint32_t)(int32_t)r;
+}
+static void f_lstrlenW(CPU *c) {
+    size_t n = 0;
+    for (;; n++) { const uint16_t *p = (const uint16_t *)void_guest64_mapped(A0(c) + 2 * n, 2); if (!p || !*p) break; }
+    c->rax = n;
+}
+static void f_LocalFree(CPU *c) { c->rax = A0(c) && void_heap64_free(A0(c)) != 0 ? A0(c) : 0; }   /* NULL on success */
+static void f_Zero(CPU *c) { c->rax = 0; }
+static void f_One(CPU *c) { c->rax = 1; }
+static void f_UserLang(CPU *c) { c->rax = 0x0409; }
+static void f_OutputDebugStringW(CPU *c) { (void)c; }
+
+void void_files64_register(void) {
+    static const struct { const char *name; void_shim64_fn fn; } t[] = {
+        {"CloseHandle", f_CloseHandle}, {"GetFileType", f_GetFileType}, {"WriteFile", f_WriteFile}, {"ReadFile", f_ReadFile},
+        {"FlushFileBuffers", f_FlushFileBuffers}, {"SetFilePointerEx", f_SetFilePointerEx}, {"GetFileSizeEx", f_GetFileSizeEx},
+        {"SetEndOfFile", f_SetEndOfFile}, {"GetFileTime", f_GetFileTime}, {"GetFileInformationByHandle", f_GetFileInformationByHandle},
+        {"CreateFileMappingA", f_CreateFileMappingA}, {"MapViewOfFile", f_MapViewOfFile}, {"UnmapViewOfFile", f_UnmapViewOfFile}, {"SetFileTime", f_SetFileTime},
+        {"CreateFileW", f_CreateFileW}, {"CreateFileA", f_CreateFileA},
+        {"GetFileAttributesA", f_GetFileAttributesA}, {"SetFileAttributesA", f_SetFileAttributesA},
+        {"CreateDirectoryA", f_CreateDirectoryA}, {"CreateDirectoryW", f_CreateDirectoryW}, {"DeleteFileA", f_DeleteFileA},
+        {"RemoveDirectoryA", f_RemoveDirectoryA}, {"MoveFileExA", f_MoveFileExA}, {"CopyFileA", f_CopyFileA},
+        {"GetCurrentDirectoryA", f_GetCurrentDirectoryA}, {"GetCurrentDirectoryW", f_GetCurrentDirectoryW},
+        {"SetCurrentDirectoryA", f_SetCurrentDirectoryA}, {"GetFullPathNameW", f_GetFullPathNameW}, {"GetDriveTypeW", f_GetDriveTypeW},
+        {"FindFirstFileA", f_FindFirstFileA}, {"FindFirstFileExW", f_FindFirstFileExW}, {"FindNextFileA", f_FindNextFileA},
+        {"FindNextFileW", f_FindNextFileW}, {"FindClose", f_FindClose},
+        {"CreateEventA", f_CreateEvent}, {"CreateEventW", f_CreateEvent}, {"SetEvent", f_SetEvent}, {"ResetEvent", f_ResetEvent},
+        {"CreateMutexA", f_CreateMutexA}, {"WaitForSingleObject", f_WaitForSingleObject}, {"WaitForSingleObjectEx", f_WaitForSingleObject},
+        {"WaitForMultipleObjects", f_WaitForMultipleObjects},
+        {"GetSystemTime", f_GetSystemTime}, {"SystemTimeToFileTime", f_SystemTimeToFileTime},
+        {"FileTimeToSystemTime", f_FileTimeToSystemTime}, {"FileTimeToLocalFileTime", f_FileTimeToLocalFileTime},
+        {"CompareFileTime", f_CompareFileTime}, {"GetTimeZoneInformation", f_GetTimeZoneInformation},
+        {"GetDateFormatA", f_GetDateFormatA}, {"GetDateFormatW", f_GetDateFormatW}, {"GetTimeFormatA", f_GetTimeFormatA}, {"GetVersionExA", f_GetVersionExA}, {"GlobalMemoryStatus", f_GlobalMemoryStatus},
+        {"GetComputerNameA", f_GetComputerNameA}, {"MulDiv", f_MulDiv}, {"lstrlenW", f_lstrlenW}, {"LocalFree", f_LocalFree},
+        {"GetUserDefaultLangID", f_UserLang}, {"OutputDebugStringW", f_OutputDebugStringW},
+        {"HeapValidate", f_One}, {"SetEnvironmentVariableW", f_One}, {"DebugBreak", f_Zero},
+        {"GetThreadPriority", f_Zero}, {"SetThreadPriority", f_One}, {"SetThreadAffinityMask", f_One},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);
+}

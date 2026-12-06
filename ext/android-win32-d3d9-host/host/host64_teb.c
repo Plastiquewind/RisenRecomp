@@ -47,8 +47,14 @@ static uint32_t g_pid = 0x1000;
 static void put64(uint64_t va, uint64_t v) { memcpy(recomp_guest_base + va, &v, 8); }
 static void put32(uint64_t va, uint32_t v) { memcpy(recomp_guest_base + va, &v, 4); }
 
+/* PEB->ProcessParameters (+0x20): runtime start-up code reads it, so it points at a normalised, otherwise empty
+ * RTL_USER_PROCESS_PARAMETERS block (MaximumLength, Length, Flags = RTL_USER_PROC_PARAMS_NORMALIZED). */
 uint64_t void_peb64(void) {
-    if (!g_peb) g_peb = void_vm64_alloc(PEB64_SIZE, 0, VOID64_PROT_READ | VOID64_PROT_WRITE);
+    if (!g_peb) {
+        g_peb = void_vm64_alloc(PEB64_SIZE, 0, VOID64_PROT_READ | VOID64_PROT_WRITE);
+        uint64_t pp = g_peb ? void_vm64_alloc(0x1000, 0, VOID64_PROT_READ | VOID64_PROT_WRITE) : 0;
+        if (pp) { put32(pp, 0x440); put32(pp + 4, 0x440); put32(pp + 8, 1); put64(g_peb + 0x20, pp); }
+    }
     return g_peb;
 }
 

@@ -1,5 +1,5 @@
 /* Standard handles, console and code-page calls the C runtime's start-up and string functions use, for the 64-bit
- * host. Files proper (CreateFileW, ReadFile, find) come with the game-root mapping and are not here yet. Strings are
+ * host. Files and handles are in host64_files.c. Strings are
  * converted for UTF-8 (65001) and treated as Latin-1 for every other code page. */
 #include "host64.h"
 #include <stdio.h>
@@ -42,32 +42,7 @@ static void k_SetStdHandle(CPU *c) {
     g_std[i] = A1(c);
     c->rax = 1;
 }
-static int is_std(uint64_t h) { return h == 0x10 || h == 0x14 || h == 0x18; }
-static void k_GetFileType(CPU *c) {
-    if (is_std(A0(c))) { c->rax = FILE_TYPE_PIPE; return; }
-    io_error(ERR_INVALID_HANDLE);
-    c->rax = FILE_TYPE_UNKNOWN;
-}
-static void k_CloseHandle(CPU *c) {
-    if (is_std(A0(c))) { c->rax = 1; return; }
-    io_error(ERR_INVALID_HANDLE);
-    c->rax = 0;
-}
-static void k_WriteFile(CPU *c) {
-    uint64_t h = A0(c), buf = A1(c), n = (uint32_t)A2(c), written = A3(c);
-    if (h != 0x14 && h != 0x18) { io_error(ERR_INVALID_HANDLE); c->rax = 0; return; }
-    const void *p = n ? void_guest64_mapped(buf, n) : (const void *)"";
-    if (!p) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
-    fwrite(p, 1, (size_t)n, h == 0x14 ? stdout : stderr);
-    uint32_t *w = written ? (uint32_t *)void_guest64_mapped(written, 4) : NULL;
-    if (w) *w = (uint32_t)n;
-    c->rax = 1;
-}
-static void k_FlushFileBuffers(CPU *c) {
-    if (is_std(A0(c))) { fflush(NULL); c->rax = 1; return; }
-    io_error(ERR_INVALID_HANDLE);
-    c->rax = 0;
-}
+/* GetFileType, CloseHandle, WriteFile and FlushFileBuffers live with the handle table in host64_files.c. */
 /* A redirected process has no console: these fail as they do for a pipe. */
 static void k_GetConsoleMode(CPU *c) { io_error(ERR_INVALID_HANDLE); c->rax = 0; }
 static void k_WriteConsoleW(CPU *c) { io_error(ERR_INVALID_HANDLE); c->rax = 0; }
@@ -116,8 +91,8 @@ static int utf8_next(const uint8_t *s, size_t n, uint32_t *cp) {
 
 static void k_MultiByteToWideChar(CPU *c) {
     uint32_t cp = (uint32_t)A0(c);
-    int32_t srclen = (int32_t)STK(c, 4), dstcap = (int32_t)STK(c, 6);
-    uint64_t src = A2(c), dst = STK(c, 5);
+    int32_t srclen = (int32_t)A3(c), dstcap = (int32_t)STK(c, 5);
+    uint64_t src = A2(c), dst = STK(c, 4);
     if (!src || srclen == 0 || dstcap < 0) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
     if (srclen < 0) {                                          /* NUL-terminated: the terminator is converted too */
         srclen = 0;
@@ -145,8 +120,8 @@ static void k_MultiByteToWideChar(CPU *c) {
 
 static void k_WideCharToMultiByte(CPU *c) {
     uint32_t cp = (uint32_t)A0(c);
-    int32_t srclen = (int32_t)STK(c, 4), dstcap = (int32_t)STK(c, 6);
-    uint64_t src = A2(c), dst = STK(c, 5), used_default = STK(c, 8);
+    int32_t srclen = (int32_t)A3(c), dstcap = (int32_t)STK(c, 5);
+    uint64_t src = A2(c), dst = STK(c, 4), used_default = STK(c, 7);
     if (!src || srclen == 0 || dstcap < 0) { io_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }
     if (srclen < 0) {
         srclen = 0;
@@ -303,6 +278,32 @@ static void k_SHGetFolderPathA(CPU *c) {
     c->rax = 0;                                                 /* S_OK */
 }
 
+/* SHGetKnownFolderPath(rfid, flags, token, PWSTR *out): the result is CoTaskMem memory (the host heap). Folders are
+ * recognised by the first dword of their id. */
+static void k_SHGetKnownFolderPath(CPU *c) {
+    const uint32_t *id = (const uint32_t *)void_guest64_mapped(A0(c), 16);
+    uint64_t *out = (uint64_t *)void_guest64_mapped(A3(c), 8);
+    if (!id || !out) { c->rax = 0x80070057u; return; }
+    *out = 0;
+    const char *f = NULL;
+    switch (*id) {
+    case 0xFDD39AD0u: f = "C:\\Users\\player\\Documents"; break;                          /* FOLDERID_Documents */
+    case 0x4C5C32FFu: f = "C:\\Users\\player\\Saved Games"; break;                        /* FOLDERID_SavedGames */
+    case 0x3EB685DBu: f = "C:\\Users\\player\\AppData\\Roaming"; break;                  /* FOLDERID_RoamingAppData */
+    case 0xF1B32785u: f = "C:\\Users\\player\\AppData\\Local"; break;                    /* FOLDERID_LocalAppData */
+    case 0x62AB5D82u: f = "C:\\ProgramData"; break;                                         /* FOLDERID_ProgramData */
+    case 0x5E6C858Fu: f = "C:\\Users\\player"; break;                                     /* FOLDERID_Profile */
+    default: c->rax = 0x80070002u; return;                                                    /* a folder this host does not model */
+    }
+    size_t n = strlen(f);
+    uint64_t va = void_heap64_alloc(2 * (n + 1), 1);
+    uint16_t *w = va ? (uint16_t *)void_guest64_ptr(va, 2 * (n + 1)) : NULL;
+    if (!w) { c->rax = 0x8007000Eu; return; }
+    for (size_t i = 0; i <= n; i++) w[i] = (uint8_t)f[i];
+    *out = va;
+    c->rax = 0;
+}
+
 static void k_SHGetSpecialFolderPathA(CPU *c) {                /* hwnd, path, csidl, create */
     const char *f = folder_for((uint32_t)A2(c));
     size_t n = f ? strlen(f) : 0;
@@ -321,17 +322,17 @@ void void_io64_register(void) {
         {"lstrlenA", k_lstrlenA}, {"lstrcpyA", k_lstrcpyA}, {"lstrcpynA", k_lstrcpynA}, {"lstrcatA", k_lstrcatA},
         {"lstrcmpA", k_lstrcmpA}, {"lstrcmpiA", k_lstrcmpiA},
         {"GetEnvironmentVariableA", k_GetEnvironmentVariable}, {"GetEnvironmentVariableW", k_GetEnvironmentVariable},
-        {"GetStdHandle", k_GetStdHandle}, {"SetStdHandle", k_SetStdHandle}, {"GetFileType", k_GetFileType},
-        {"CloseHandle", k_CloseHandle}, {"WriteFile", k_WriteFile}, {"FlushFileBuffers", k_FlushFileBuffers},
+        {"GetStdHandle", k_GetStdHandle}, {"SetStdHandle", k_SetStdHandle},
         {"GetConsoleMode", k_GetConsoleMode}, {"WriteConsoleW", k_WriteConsoleW}, {"GetConsoleCP", k_GetConsoleCP}, {"AreFileApisANSI", k_AreFileApisANSI},
         {"GetEnvironmentStringsW", k_GetEnvironmentStringsW}, {"FreeEnvironmentStringsW", k_FreeEnvironmentStringsW},
         {"IsValidCodePage", k_IsValidCodePage}, {"GetCPInfo", k_GetCPInfo},
         {"MultiByteToWideChar", k_MultiByteToWideChar}, {"WideCharToMultiByte", k_WideCharToMultiByte},
-        {"GetStringTypeW", k_GetStringTypeW}, {"LCMapStringW", k_LCMapStringW},
+        {"GetStringTypeW", k_GetStringTypeW}, {"LCMapStringW", k_LCMapStringW}, {"LCMapStringEx", k_LCMapStringW},
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);
     void_shim64_register("shell32.dll", "SHGetFolderPathA", k_SHGetFolderPathA);
     void_shim64_register("shell32.dll", "SHGetSpecialFolderPathA", k_SHGetSpecialFolderPathA);
+    void_shim64_register("shell32.dll", "SHGetKnownFolderPath", k_SHGetKnownFolderPath);
     static const char *ver[] = {"GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW", "GetFileVersionInfoA",
         "GetFileVersionInfoW", "VerQueryValueA", "VerQueryValueW"};
     for (size_t i = 0; i < sizeof ver / sizeof *ver; i++) void_shim64_register("version.dll", ver[i], k_NoVersionInfo);

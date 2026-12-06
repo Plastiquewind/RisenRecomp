@@ -129,6 +129,7 @@ uint64_t void_call_guest64(CPU *c, uint64_t va, const uint64_t *args, int nargs,
 void void_host64_set_fatal(void (*fn)(const char *msg));
 /* Stop through the installed handler (shims use it for states the host cannot continue from). */
 void void_host64_fatal(const char *msg);
+int void_dispatch64_history(uint64_t *out, int max);   /* the last guest call targets, oldest first; returns how many */
 
 /* ---- PE32+ loader (host64_pe.c) ------------------------------------------------------------------------- */
 
@@ -162,6 +163,11 @@ void void_kernel32_64_register(void);
 
 /* Standard handles, console, environment and code-page conversion calls (host64_io.c). */
 void void_io64_register(void);
+void void_files64_register(void);                 /* kernel objects and files: handle table, CreateFile*, events, mutexes, waits */
+/* Where the guest's Windows paths land: <guest_root> (e.g. "C:\Games\Game") maps to <host_root>, <guest_home> to
+ * <host_data>; call before running guest code. */
+void void_files64_set_roots(const char *guest_root, const char *host_root, const char *guest_home, const char *host_data);
+void void_files64_set_cwd(const char *guest_dir);   /* the guest's current directory, e.g. the game's bin folder */
 void void_ole64_register(void);                   /* ole32, oleaut32, usp10, wsock32, xinput1_4: GUIDs and BSTRs work, services report absent */
 void void_user32_64_register(void);               /* user32, gdi32 and advapi32 pieces: windows, messages, metrics */
 void void_window64_set_screen(int32_t w, int32_t h);
