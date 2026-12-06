@@ -193,8 +193,29 @@ SSE64_EXTRA = (
                  'rsqrtps', 'rsqrtss', 'rcpss', 'cvtdq2pd',
                  'movlps', 'movhps', 'movlpd', 'movhpd',
                  'cvtsi2ssl', 'cvtsi2sdl', 'cvtsi2ssq', 'cvtsi2sdq',
+                 'cvtpd2dq', 'cvttpd2dq', 'pcmpistri', 'pinsrb',
                  'ldmxcsr', 'stmxcsr'})
 )
+
+# SSE4.1 sign/zero extension: the low elements of the source, each widened into a full destination element. The
+# count is the number of elements, and count * width is always the whole register, so every byte is written.
+PMOV = {
+    'pmovsxbw': ('i8',  'i16', 8), 'pmovsxwd': ('i16', 'i32', 4),
+    'pmovsxdq': ('i32', 'i64', 2), 'pmovsxbq': ('i8',  'i64', 2),
+    'pmovsxwq': ('i16', 'i64', 2),
+    'pmovzxbw': ('u8',  'u16', 8), 'pmovzxwd': ('u16', 'u32', 4),
+    'pmovzxdq': ('u32', 'u64', 2), 'pmovzxbq': ('u8',  'u64', 2),
+    'pmovzxwq': ('u16', 'u64', 2),
+}
+
+# 256-bit (VEX.L=1) forms this lifter implements. Anything else with a ymm operand becomes a TODO rather than being
+# translated into its low half alone: that would leave the upper half of a 256-bit destination stale, which is the
+# quiet kind of wrong this machine model exists to avoid.
+VEX256_MOVES = frozenset({'vmovdqa', 'vmovdqu', 'vmovaps', 'vmovups'})
+VEX256_LOGIC = {'vpxor': '^', 'vpand': '&', 'vpor': '|', 'vpandn': 'andn'}
+VEX256_CMP = frozenset({'vpcmpeqb', 'vpcmpeqw', 'vpcmpeqd', 'vpcmpeqq'})
+VEX256_MNEMONICS = (VEX256_MOVES | frozenset(VEX256_LOGIC) | VEX256_CMP
+                    | frozenset({'vpmovmskb', 'vzeroupper', 'vzeroall'}))
 
 # ---- packed integer ----
 #
@@ -291,8 +312,8 @@ PINTEGER_MISC = frozenset({
 SSE64_MNEMONICS = (SSE_MNEMONICS | SSE64_EXTRA
                    | frozenset(PUNPCK) | frozenset(PACK) | frozenset(PSHIFT)
                    | frozenset(PLANE) | frozenset(PSAT) | frozenset(PCMP)
-                   | frozenset(PMINMAX) | frozenset(PSHUF) | PINTEGER_MISC
-                   | SSE64_MOV128)
+                   | frozenset(PMINMAX) | frozenset(PSHUF) | frozenset(PMOV)
+                   | PINTEGER_MISC | SSE64_MOV128)
 
 
 class _NoBndInsn:
@@ -509,6 +530,26 @@ class Lifter:
             raise NotImplementedError('not an xmm operand: %s' % name)
         return int(name[3:])
 
+    def _is_ymm(self, op):
+        return op.type == X86_OP_REG and self.rname(op.reg).startswith('ymm')
+
+    def _yi(self, op):
+        name = self.rname(op.reg) if op.type == X86_OP_REG else '<mem>'
+        if not name.startswith('ymm') or not name[3:].isdigit():
+            raise NotImplementedError('not a ymm operand: %s' % name)
+        return int(name[3:])
+
+    def _ymm_load(self, insn, op, lo, hi):
+        """Statements that read a 256-bit operand into the two named XMM locals.
+
+        The two halves of a ymm register live in separate arrays, and a memory operand is read as one 32-byte
+        access, so both cases are spelled out here instead of being folded into one expression.
+        """
+        if self._is_ymm(op):
+            k = self._yi(op)
+            return ['%s = c->xmm[%d]; %s = c->ymm_hi[%d];' % (lo, k, hi, k)]
+        return ['rdymm(%s, &%s, &%s);' % (self.addr_expr(insn, op), lo, hi)]
+
     def is_sse(self, insn):
         m = insn.mnemonic
         if m not in SSE64_MNEMONICS and not SSE_CMP_RE.match(m) \
@@ -677,6 +718,31 @@ class Lifter:
             k = self._xi(d)
             return ['c->xmm[%d].u16[%d] = (uint16_t)(%s);'
                     % (k, ops[2].imm & 7, self.src(insn, s))]
+
+        if m == 'pinsrb':
+            # Same family, byte granularity: the low byte of a register or a byte of memory into one lane.
+            k = self._xi(d)
+            return ['c->xmm[%d].u8[%d] = (uint8_t)(%s);'
+                    % (k, ops[2].imm & 15, self.src(insn, s))]
+
+        if m in PMOV:
+            sf, df, n = PMOV[m]
+            k = self._xi(d)
+            ssz = int(sf[1:]) // 8
+            nbytes = n * ssz
+            cast = ('int%s_t' if df[0] == 'i' else 'uint%s_t') % df[1:]
+            if self._is_xmm(s):
+                out = ['{ XMM _s = c->xmm[%d];' % self._xi(s)]
+            else:
+                # A memory source is only nbytes wide, not 16: reading a whole register from it would fault at the
+                # end of a page for no reason.
+                fn = {2: 'rd16', 4: 'rd32', 8: 'rd64'}[nbytes]
+                out = ['{ XMM _s; _s.u64[0] = %s(%s); _s.u64[1] = 0;'
+                       % (fn, self.addr_expr(insn, s))]
+            for i in range(n):
+                out.append(' c->xmm[%d].%s[%d] = (%s)_s.%s[%d];' % (k, df, i, cast, sf, i))
+            out.append(' }')
+            return [''.join(out)]
 
         if m in PUNPCK:
             fld, n, base = PUNPCK[m]
@@ -871,6 +937,14 @@ class Lifter:
             rd_ = self._sd if m.endswith('sd') else self._ss
             return ['sse_compare(c, %s, %s);' % (rd_(insn, d), rd_(insn, s))]
 
+        if m == 'pcmpistri':
+            # The result goes to ECX, not to the register named first, and the flags are the instruction's own
+            # (see the helper). Only the 8-bit element form is modelled; imm8[1:0] = 01 selects the word form.
+            if ops[2].imm & 1:
+                return [_todo(ea, 'pcmpistri: 16-bit element form')]
+            return ['{ uint32_t _i = sse_pcmpistri(c, %s, %s, %uu); SET32(c->rcx, _i); }'
+                    % (self._xm(insn, d), self._xm(insn, s), ops[2].imm & 0xFF)]
+
         # ---- compares that write a mask ----
         mm = SSE_CMP_RE.match(m)
         if mm:
@@ -1001,6 +1075,18 @@ class Lifter:
                     ' c->xmm[%d].f64[0] = _a; c->xmm[%d].f64[1] = _b; }'
                     % (self.addr_expr(insn, s), n, n)]
 
+        if m in ('cvtpd2dq', 'cvttpd2dq'):
+            # Two doubles to two dwords, in the LOW 64 bits; the rest of the destination is zeroed because the
+            # instruction writes a full 128-bit register. cvtpd2dq rounds by MXCSR, which the lifted build performs
+            # at the host's rounding mode, so `nearbyint` is the closest C spelling of what the game asks for (it
+            # leaves the value alone in the default mode and is only distinguishable if the game changes it).
+            n = self._xi(d)
+            conv = ('sse_cvtt_i32(_s.f64[%d])' if m == 'cvttpd2dq'
+                    else 'sse_cvtt_i32(nearbyint(_s.f64[%d]))')
+            return ['{ XMM _s = %s; c->xmm[%d].i32[0] = %s; c->xmm[%d].i32[1] = %s;'
+                    ' c->xmm[%d].u64[1] = 0; }'
+                    % (self._xm(insn, s), n, conv % 0, n, conv % 1, n)]
+
         if m == 'cvtpd2ps':
             n = self._xi(d)
             return ['{ XMM _s = %s;'
@@ -1030,31 +1116,119 @@ class Lifter:
 
     def is_vex(self, insn):
         m = insn.mnemonic
-        if m == 'vzeroupper':
+        if m in ('vzeroupper', 'vzeroall'):
             return True
-        if any(op.type == X86_OP_REG and self.rname(op.reg).startswith('ymm') for op in insn.operands):
-            return False
+        if any(self._is_ymm(op) for op in insn.operands):
+            # A 256-bit operand is accepted only for a form that is actually implemented at that width.
+            return m in VEX256_MNEMONICS
         if VEX_FMA_RE.match(m):
             return True
         return self.is_sse(self._as_sse(insn))
 
+    def _clear_ymm_hi(self, op):
+        """A VEX.128 instruction zeroes the upper 128 bits of its destination register.
+
+        This is not bookkeeping: a later 256-bit read sees whatever is left there, so without the clear it would
+        pick up a value from some earlier, unrelated 128-bit write to the same register.
+        """
+        if op is None or not self._is_xmm(op):
+            return []
+        k = self._xi(op)
+        return ['c->ymm_hi[%d].u64[0] = 0; c->ymm_hi[%d].u64[1] = 0;' % (k, k)]
+
     def vex(self, insn):
         m = insn.mnemonic
         ops = insn.operands
-        if m == 'vzeroupper':
-            # The upper halves of the ymm registers are not modelled, so there is nothing to clear.
-            return ['/* vzeroupper: upper halves not modelled */']
+        if m in ('vzeroupper', 'vzeroall'):
+            # vzeroupper discards the upper halves; vzeroall also zeroes the low ones.
+            out = []
+            for k in range(16):
+                if m == 'vzeroall':
+                    out.append('c->xmm[%d].u64[0] = c->xmm[%d].u64[1] = 0;' % (k, k))
+                out.append('c->ymm_hi[%d].u64[0] = c->ymm_hi[%d].u64[1] = 0;' % (k, k))
+            return [' '.join(out)]
+        if any(self._is_ymm(op) for op in ops):
+            return self.vex256(insn)
         if VEX_FMA_RE.match(m):
-            return self.vex_fma(insn)
-        if len(ops) == 2:
-            return self.sse(self._as_sse(insn))
-        if len(ops) != 3 or not self._is_xmm(ops[0]) or not self._is_xmm(ops[1]):
+            return self.vex_fma(insn) + self._clear_ymm_hi(ops[0])
+        if len(ops) <= 2 or (len(ops) == 3 and ops[-1].type == X86_OP_IMM):
+            # A two-operand VEX form is its SSE form, and so is a three-operand one that ends in an immediate:
+            # vpshufd, vroundps and vpextrw never had a second source register to encode.
+            return self.sse(self._as_sse(insn)) + self._clear_ymm_hi(ops[0] if ops else None)
+        if len(ops) == 3 or (len(ops) == 4 and ops[-1].type == X86_OP_IMM):
+            # Three operands and no immediate, or four with one: the destination is the first register and the
+            # second is a source the SSE form does not have. Compute into the scratch register seeded with that
+            # source, then copy out, so the destination may alias either source.
+            if not self._is_xmm(ops[0]) or not self._is_xmm(ops[1]):
+                return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
+            scratch = SimpleNamespace(type=X86_OP_REG, reg=X86_REG_XMM16, size=16)
+            body = self.sse(self._as_sse(insn, [scratch] + ops[2:]))
+            return (['c->xmm[%d] = c->xmm[%d];' % (VEX_SCRATCH, self._xi(ops[1]))]
+                    + body
+                    + ['c->xmm[%d] = c->xmm[%d];' % (self._xi(ops[0]), VEX_SCRATCH)]
+                    + self._clear_ymm_hi(ops[0]))
+        return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
+
+    def vex256(self, insn):
+        m = insn.mnemonic
+        ops = insn.operands
+        if m in VEX256_MOVES:
+            if len(ops) != 2:
+                return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
+            d, s = ops
+            if self._is_ymm(d):
+                k = self._yi(d)
+                if self._is_ymm(s):
+                    j = self._yi(s)
+                    return ['{ XMM _lo = c->xmm[%d], _hi = c->ymm_hi[%d];'
+                            ' c->xmm[%d] = _lo; c->ymm_hi[%d] = _hi; }' % (j, j, k, k)]
+                return ['{ XMM _lo, _hi; rdymm(%s, &_lo, &_hi);'
+                        ' c->xmm[%d] = _lo; c->ymm_hi[%d] = _hi; }'
+                        % (self.addr_expr(insn, s), k, k)]
+            if self._is_ymm(s):
+                j = self._yi(s)
+                return ['wrymm(%s, c->xmm[%d], c->ymm_hi[%d]);'
+                        % (self.addr_expr(insn, d), j, j)]
             return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
-        scratch = SimpleNamespace(type=X86_OP_REG, reg=X86_REG_XMM16, size=16)
-        body = self.sse(self._as_sse(insn, [scratch, ops[2]]))
-        return (['c->xmm[%d] = c->xmm[%d];' % (VEX_SCRATCH, self._xi(ops[1]))]
-                + body
-                + ['c->xmm[%d] = c->xmm[%d];' % (self._xi(ops[0]), VEX_SCRATCH)])
+
+        if m in VEX256_LOGIC:
+            k = self._yi(ops[0])
+            out = ['{ XMM _alo, _ahi, _blo, _bhi;']
+            out += self._ymm_load(insn, ops[1], '_alo', '_ahi')
+            out += self._ymm_load(insn, ops[2], '_blo', '_bhi')
+            for dst, a, b in (('c->xmm[%d]' % k, '_alo', '_blo'),
+                              ('c->ymm_hi[%d]' % k, '_ahi', '_bhi')):
+                for i in range(2):
+                    if VEX256_LOGIC[m] == 'andn':
+                        out.append(' %s.u64[%d] = ~%s.u64[%d] & %s.u64[%d];' % (dst, i, a, i, b, i))
+                    else:
+                        out.append(' %s.u64[%d] = %s.u64[%d] %s %s.u64[%d];'
+                                   % (dst, i, a, i, VEX256_LOGIC[m], b, i))
+            out.append(' }')
+            return [''.join(out)]
+
+        if m in VEX256_CMP:
+            fld, n, op = PCMP[m[1:]]
+            k = self._yi(ops[0])
+            ufld = 'u' + fld[1:]
+            ones = (1 << (128 // n)) - 1
+            out = ['{ XMM _alo, _ahi, _blo, _bhi;']
+            out += self._ymm_load(insn, ops[1], '_alo', '_ahi')
+            out += self._ymm_load(insn, ops[2], '_blo', '_bhi')
+            for dst, a, b in (('c->xmm[%d]' % k, '_alo', '_blo'),
+                              ('c->ymm_hi[%d]' % k, '_ahi', '_bhi')):
+                for i in range(n):
+                    out.append(' %s.%s[%d] = (%s.%s[%d] %s %s.%s[%d]) ? UINT64_C(%d) : 0;'
+                               % (dst, ufld, i, a, fld, i, op, b, fld, i, ones))
+            out.append(' }')
+            return [''.join(out)]
+
+        if m == 'vpmovmskb' and self._is_ymm(ops[1]):
+            j = self._yi(ops[1])
+            return [self.dst_write(insn, ops[0],
+                                   'sse_movmskb_32(&c->xmm[%d], &c->ymm_hi[%d])' % (j, j))]
+
+        return [_todo(insn.address, '%s %s' % (m, insn.op_str))]
 
     def vex_fma(self, insn):
         m = insn.mnemonic
@@ -1089,6 +1263,76 @@ class Lifter:
                 % (k, self._xm(insn, s1), self._xm(insn, s2), lanes, k, fld, call(names))]
 
 
+    # ---- x87 ----
+    def _st_idx(self, op):
+        mm = re.match(r'st\((\d)\)', self.md.reg_name(op.reg))
+        return int(mm.group(1)) if mm else 0
+
+    def fpu(self, insn):
+        """The x87 forms a Win64 binary actually executes.
+
+        The x64 ABI passes every float in XMM and requires the x87 stack to be empty at call boundaries, so the only
+        x87 a C++ compiler emits is inside its own helpers: MSVC writes `fmod` as `fld; fprem; fnstsw ax; and ax,0x400`
+        in a loop, and the CRT's pow/log paths expand to the same shape. Every other x87 mnemonic in this image is
+        bytes inside data (jump tables and int3 padding), so those stay a trap on purpose: silently executing data
+        would be worse than stopping.
+        """
+        m = insn.mnemonic
+        ops = insn.operands
+        memop = ops[0] if ops and ops[0].type == X86_OP_MEM else None
+
+        if m == 'fld':
+            if memop is not None:
+                a = self.addr_expr(insn, memop)
+                if memop.size == 8:
+                    src = 'rdsd(%s)' % a
+                elif memop.size == 4:
+                    src = '(double)rdss(%s)' % a
+                else:
+                    return [_todo(insn.address, 'x87 load width %d: %s %s' % (memop.size, m, insn.op_str))]
+            else:
+                src = 'fpu_st(c, %d)' % self._st_idx(ops[0])
+            return ['fpu_push(c, %s);' % src]
+
+        if m in ('fst', 'fstp'):
+            pop = ' fpu_pop(c);' if m == 'fstp' else ''
+            if memop is not None:
+                a = self.addr_expr(insn, memop)
+                if memop.size == 8:
+                    st = 'wrsd(%s, fpu_st(c, 0));' % a
+                elif memop.size == 4:
+                    st = 'wrss(%s, (float)fpu_st(c, 0));' % a
+                else:
+                    return [_todo(insn.address, 'x87 store width %d: %s %s' % (memop.size, m, insn.op_str))]
+                return [st + pop]
+            i = self._st_idx(ops[0]) if ops else 0
+            return ['fpu_st_set(c, %d, fpu_st(c, 0));%s' % (i, pop)]
+
+        if m == 'ffree':
+            return ['fpu_free(c, %d);' % self._st_idx(ops[0])]
+        if m in ('fnclex', 'fclex'):
+            return ['fpu_clear_exceptions(c);']
+        if m in ('fninit', 'finit'):
+            return ['fpu_init(c);']
+        if m in ('fwait', 'wait'):
+            return ['/* fwait: no unmasked x87 exception is modelled */']
+        if m in ('fprem', 'fprem1'):
+            return ['fpu_remainder(c, %d);' % (1 if m == 'fprem1' else 0)]
+        if m == 'fnstsw':
+            if ops and ops[0].type == X86_OP_REG:
+                return ['SET16(c->rax, c->fpu_sw);']      # the only register destination is AX
+            return [self.wr(insn, ops[0], 'c->fpu_sw')]
+        if m in ('fnstcw', 'fstcw'):
+            if memop is not None:
+                return [self.wr(insn, memop, 'c->fpu_cw')]
+            return [_todo(insn.address, 'x87 store control word: %s %s' % (m, insn.op_str))]
+        if m in ('fldcw',):
+            if memop is not None:
+                return ['c->fpu_cw = (uint16_t)%s;' % self.rd(insn, memop)]
+            return [_todo(insn.address, 'x87 load control word: %s %s' % (m, insn.op_str))]
+
+        return [_todo(insn.address, '%s %s (x87 form not modelled)' % (m, insn.op_str))]
+
     def translate(self, insn, labels):
         m = insn.mnemonic
         ops = insn.operands
@@ -1114,10 +1358,11 @@ class Lifter:
         def sz0():
             return ops[0].size
 
-        # x87 and MMX are not modelled - see the module docstring. Caught here
-        # so they cannot fall through into a same-named integer handler.
+        # x87 shares no encoding space with the integer handlers, but a bare `f...` mnemonic would fall through to them,
+        # so it is caught here first. The few forms a Win64 binary really executes are translated; the rest (all data
+        # in this image) stay a trap, because executing jump-table bytes silently is worse than stopping.
         if m[0] == 'f' and m not in ('fs',):
-            return [_todo(ea, '%s %s (x87 not modelled)' % (m, insn.op_str))]
+            return self.fpu(insn)
 
         if m.startswith('v') and self.is_vex(insn):
             return self.vex(insn)
@@ -1420,18 +1665,15 @@ class Lifter:
             v = self.src(insn, s)
             sg = (m == 'idiv')
             if sz == 8:
-                # The true operation is 128/64. A compiler emits this shape only
-                # after setting rdx to the sign extension of rax (cqo) or to
-                # zero, so the 64/64 form below is what actually runs. A genuine
-                # 128-bit numerator would need __int128 and is caught, not guessed.
-                if sg:
-                    return ['{ int64_t _n=(int64_t)c->rax, _d=(int64_t)(%s);' % v,
-                            '  if ((c->rdx != 0) && (c->rdx != ~(uint64_t)0))'
-                            ' RECOMP_TODO(0x%X, "idiv: true 128-bit numerator");' % ea,
-                            '  c->rax=(uint64_t)(_n/_d); c->rdx=(uint64_t)(_n%_d); }']
-                return ['{ uint64_t _n=c->rax, _d=(uint64_t)(%s);' % v,
-                        '  if (c->rdx != 0) RECOMP_TODO(0x%X, "div: true 128-bit numerator");' % ea,
-                        '  c->rax=_n/_d; c->rdx=_n%_d; }']
+                # The true operation is 128/64: the numerator is the whole RDX:RAX pair. A compiler emits this
+                # shape after xor edx,edx or cqo, so the numerator is almost always already narrow - but "almost
+                # always" is not the contract, and a genuine 128-bit numerator is computed exactly rather than
+                # aborted (see divu128_64 / divs128_64 in cpu64.h).
+                fn = 'divs128_64' if sg else 'divu128_64'
+                return ['{ uint64_t _q, _r;'
+                        ' if (!%s(c->rdx, c->rax, (uint64_t)(%s), &_q, &_r))'
+                        ' RECOMP_TODO(0x%X, "%s: quotient does not fit or divisor is zero");'
+                        ' c->rax = _q; c->rdx = _r; }' % (fn, v, ea, m)]
             if sz == 4:
                 if sg:
                     return ['{ int64_t _n=(int64_t)(((uint64_t)R32(c->rdx)<<32)|R32(c->rax));'
@@ -1561,6 +1803,11 @@ class Lifter:
             return ['do_cpuid(c);']
         if m == 'xlatb':
             return ['SET8L(c->rax, rd8(c->rbx + R8L(c->rax)));']
+        if m == 'int' and insn.op_str.strip() == '0x29':
+            # Windows x64 __fastfail: the fail code is in ECX, and the process must terminate. Every use is a
+            # security check that has already failed (stack cookie, /guard, invalid parameter), so trapping with a
+            # name that says so is the correct port behaviour - a silent continue would be worse than the crash.
+            return [_todo(ea, '__fastfail (int 0x29)')]
 
         return [_todo(ea, '%s %s' % (m, insn.op_str))]
 

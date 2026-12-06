@@ -46,6 +46,19 @@ typedef struct CPU {
     uint32_t mxcsr;
     /* xmm[16] is scratch: the VEX three-operand forms compute into it, so the destination can alias a source. */
     XMM xmm[17];
+    /* The upper 128 bits of ymm0-15, kept in a parallel array so every existing 128-bit path keeps working
+     * unchanged. The rules that make this correct are the ones the ISA states: a VEX.128 instruction ZEROES the
+     * destination's upper half, a legacy SSE instruction leaves it alone, and a 256-bit operation reads and writes
+     * both halves. Miss the first rule and a 256-bit read sees data from an earlier, unrelated 128-bit value. */
+    XMM ymm_hi[17];
+    /* x87. Win64 code contains almost none, but it does contain the CRT's inlined `fmod`, which is
+     * `fld / fprem / fnstsw ax`; trapping it would abort the game. The registers are doubles, the same model the
+     * 32-bit host uses (android-win32-d3d9-host/runtime/recomp_types.h). TOP lives in the status word exactly where
+     * the hardware keeps it, so FNSTSW is a plain read and every push and pop updates the field a later FNSTSW sees. */
+    double st[8];
+    uint16_t fpu_sw;
+    uint16_t fpu_cw;
+    uint8_t fpu_tag[8];
 } CPU;
 
 /* Set by the host: the host address of guest address 0, and the TEB of the running thread (gs:). */
@@ -71,12 +84,23 @@ static inline uint64_t rd64(uint64_t a) { uint64_t v; memcpy(&v, recomp_host(a),
 static inline float rdss(uint64_t a) { float v; memcpy(&v, recomp_host(a), 4); return v; }
 static inline double rdsd(uint64_t a) { double v; memcpy(&v, recomp_host(a), 8); return v; }
 static inline XMM rdxm(uint64_t a) { XMM v; memcpy(&v, recomp_host(a), 16); return v; }
+/* A 256-bit access is two 16-byte ones: the low half into the low register, the high half into ymm_hi. */
+static inline void rdymm(uint64_t a, XMM *lo, XMM *hi)
+{
+    memcpy(lo, recomp_host(a), 16);
+    memcpy(hi, recomp_host(a) + 16, 16);
+}
 
 static inline void wr8(uint64_t a, uint8_t v) { memcpy(recomp_host(a), &v, 1); }
 static inline void wr16(uint64_t a, uint16_t v) { memcpy(recomp_host(a), &v, 2); }
 static inline void wr32(uint64_t a, uint32_t v) { memcpy(recomp_host(a), &v, 4); }
 static inline void wr64(uint64_t a, uint64_t v) { memcpy(recomp_host(a), &v, 8); }
 static inline void wrxm(uint64_t a, XMM v) { memcpy(recomp_host(a), &v, 16); }
+static inline void wrymm(uint64_t a, XMM lo, XMM hi)
+{
+    memcpy(recomp_host(a), &lo, 16);
+    memcpy(recomp_host(a) + 16, &hi, 16);
+}
 static inline void wrss(uint64_t a, float v) { memcpy(recomp_host(a), &v, 4); }
 static inline void wrsd(uint64_t a, double v) { memcpy(recomp_host(a), &v, 8); }
 
@@ -100,6 +124,148 @@ static inline uint32_t R32(uint64_t x) { return (uint32_t)x; }
 /* The guest stack. */
 static inline void push64(CPU *c, uint64_t v) { c->rsp -= 8; wr64(c->rsp, v); }
 static inline uint64_t pop64(CPU *c) { uint64_t v = rd64(c->rsp); c->rsp += 8; return v; }
+
+/* ---- x87 ----
+ * Status word layout, the hardware one: IE DE ZE OE UE PE SF ES C0 C1 C2 TOP2 TOP1 TOP0 C3 B. TOP is part of it
+ * because FNSTSW returns the whole word; keeping a second copy would be one more thing that can drift.
+ *
+ * A zeroed CPU is a valid x87 state: TOP = 0 and an empty stack with the default control word added by the host. The
+ * only consumers in a Win64 binary are the compiler's inlined transcendental/remainder helpers, which empty and
+ * reload the registers they use rather than relying on what was there.
+ */
+#define FPU_C0       0x0100u
+#define FPU_C1       0x0200u
+#define FPU_C2       0x0400u
+#define FPU_C3       0x4000u
+#define FPU_TOP_MASK 0x3800u
+#define FPU_EXC_MASK 0x80FFu          /* IE..ES and B: the bits FNCLEX clears */
+
+static inline int fpu_top(const CPU *c) { return (int)((c->fpu_sw & FPU_TOP_MASK) >> 11); }
+static inline void fpu_set_top(CPU *c, int t)
+{
+    c->fpu_sw = (uint16_t)((c->fpu_sw & ~FPU_TOP_MASK) | ((unsigned)(t & 7) << 11));
+}
+static inline int fpu_phys(const CPU *c, int i) { return (fpu_top(c) + i) & 7; }
+/* Reading an empty register does not return the stale value; the hardware stores the indefinite QNaN (this is what
+ * an FST from an FFREE'd slot writes, and the differential harness checks it). */
+static inline double fpu_indefinite(void)
+{
+    uint64_t ind = 0xFFF8000000000000ull;
+    double v;
+    memcpy(&v, &ind, sizeof v);
+    return v;
+}
+static inline double fpu_st(const CPU *c, int i)
+{
+    int p = fpu_phys(c, i);
+    return c->fpu_tag[p] ? c->st[p] : fpu_indefinite();
+}
+static inline void fpu_st_set(CPU *c, int i, double v)
+{
+    int p = fpu_phys(c, i);
+    c->st[p] = v;
+    c->fpu_tag[p] = 1;
+}
+
+static inline void fpu_push(CPU *c, double v)
+{
+    int t = (fpu_top(c) - 1) & 7;
+    fpu_set_top(c, t);
+    c->st[t] = v;
+    c->fpu_tag[t] = 1;
+}
+
+static inline double fpu_pop(CPU *c)
+{
+    int t = fpu_top(c);
+    double v = c->st[t];
+    c->fpu_tag[t] = 0;
+    fpu_set_top(c, (t + 1) & 7);
+    return v;
+}
+
+/* FFREE marks a register empty without moving TOP. The value is left in place, as the hardware leaves it; the tag
+ * only matters to a later FXAM/FNSTENV, which this runtime does not translate. */
+static inline void fpu_free(CPU *c, int i) { c->fpu_tag[fpu_phys(c, i)] = 0; }
+
+static inline void fpu_clear_exceptions(CPU *c) { c->fpu_sw &= (uint16_t)~FPU_EXC_MASK; }
+
+static inline void fpu_init(CPU *c)
+{
+    memset(c->st, 0, sizeof c->st);
+    memset(c->fpu_tag, 0, sizeof c->fpu_tag);
+    c->fpu_sw = 0;
+    c->fpu_cw = 0x027F;
+}
+
+/* FPREM/FPREM1.
+ *
+ * The hardware may need several passes and reports C2 = 1 (incomplete) between them; every caller loops until C2
+ * clears, and the value the loop finally lands on is the exact IEEE remainder of the two doubles. Computing that
+ * remainder directly and leaving C2 = 0 lands the same value on the first pass, so the caller's loop still
+ * terminates and what it observes is identical. The low three quotient bits (C0 C3 C1 = Q2 Q1 Q0) come from the
+ * exact remainder modulo 8|y|; that identity, and the invalid/empty cases below, are the ones the 32-bit runtime
+ * checks against hardware (host/core.c void_fpu_remainder). */
+static inline int fpu_is_snan(double v)
+{
+    uint64_t b;
+    memcpy(&b, &v, sizeof b);
+    return ((b >> 52) & 0x7FF) == 0x7FF && (b & 0x000FFFFFFFFFFFFFull) != 0 &&
+           (b & 0x0008000000000000ull) == 0;
+}
+
+static inline void fpu_remainder(CPU *c, int nearest)
+{
+    double x = fpu_st(c, 0), y = fpu_st(c, 1);
+    c->fpu_sw &= (uint16_t)~(FPU_C0 | FPU_C1 | FPU_C2 | FPU_C3);
+
+    /* A NaN operand is propagated as itself (quieted if it was signaling), not replaced by the indefinite. That is
+     * the IEEE rule and what the hardware does; only an invalid operation with no NaN input produces the indefinite
+     * constant. With two NaNs the one carrying the larger significand wins (sign taken from it too), and a tie in
+     * significand resolves to the positive one - measured, not guessed: it is the only way to reproduce all of
+     * `fff8..02 / 7ff8..01` and `fff8..02 / 7ff8..02` against the real FPU. */
+    if (isnan(x) || isnan(y)) {
+        double n = x;
+        if (isnan(x) && isnan(y)) {
+            uint64_t bx, by;
+            memcpy(&bx, &x, sizeof bx);
+            memcpy(&by, &y, sizeof by);
+            uint64_t sx = bx & 0x000FFFFFFFFFFFFFull, sy = by & 0x000FFFFFFFFFFFFFull;
+            n = (sy > sx || (sy == sx && !(by >> 63))) ? y : x;
+        } else if (isnan(y)) {
+            n = y;
+        }
+        if (fpu_is_snan(n)) {
+            uint64_t b;
+            memcpy(&b, &n, sizeof b);
+            b |= 0x0008000000000000ull;
+            memcpy(&n, &b, sizeof n);
+        }
+        fpu_st_set(c, 0, n);
+        return;
+    }
+    if (isinf(x) || y == 0.0) {
+        /* Masked invalid operation stores the x87 "real indefinite" and leaves C2 clear, so the caller's loop ends. */
+        fpu_st_set(c, 0, fpu_indefinite());
+        return;
+    }
+    if (isinf(y) || x == 0.0) return;          /* remainder is x, quotient 0 */
+
+    double rt = fmod(x, y);
+    double r8 = fmod(x, 8.0 * y);
+    if (isinf(8.0 * y)) r8 = x;                /* |y| near DBL_MAX: |q| < 8 already */
+    unsigned q = (unsigned)nearbyint(fabs((r8 - rt) / y)) & 7u;
+    double r = rt;
+    if (nearest) {
+        double rn = remainder(x, y);
+        if (rn != rt) q = (q + 1u) & 7u;        /* quotient rounded away from zero */
+        r = rn;
+    }
+    if (q & 1u) c->fpu_sw |= FPU_C1;
+    if (q & 2u) c->fpu_sw |= FPU_C3;
+    if (q & 4u) c->fpu_sw |= FPU_C0;
+    fpu_st_set(c, 0, r);
+}
 
 /* RFLAGS as the PUSHF / POPF instructions see them. Bit 1 is always set. */
 static inline uint64_t eflags_pack(const CPU *c)
@@ -443,6 +609,57 @@ static inline uint64_t muls64_128(int64_t a, int64_t b, uint64_t *hi)
 }
 #endif
 
+/* DIV and IDIV with a 64-bit divisor: the numerator is the full RDX:RAX pair, 128 bits. These return the quotient
+ * and remainder through q and r, and 0 when the hardware would have raised #DE - a zero divisor, or a quotient that
+ * does not fit in 64 bits. The lifted code reports that case instead of inventing an answer.
+ *
+ * The shape a compiler actually emits - `xor edx,edx` or `cqo` first, so the numerator is already zero- or
+ * sign-extended - takes the first branch and costs one native division. The shift-subtract loop is only for a
+ * genuine 128-bit numerator, which is why it is not optimised for speed. */
+static inline int divu128_64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *q, uint64_t *r)
+{
+    if (d == 0 || hi >= d) return 0;
+    if (hi == 0) { *q = lo / d; *r = lo % d; return 1; }
+    {
+        uint64_t rem = hi, quo = 0;
+        for (int i = 63; i >= 0; i--) {
+            /* rem is always below d, but a set top bit means the doubled value is above 2^64 and is larger than d,
+             * so that step always subtracts. */
+            uint64_t carry = rem >> 63;
+            rem = (rem << 1) | ((lo >> i) & 1);
+            quo <<= 1;
+            if (carry || rem >= d) { rem -= d; quo |= 1; }
+        }
+        *q = quo; *r = rem;
+        return 1;
+    }
+}
+
+static inline int divs128_64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *q, uint64_t *r)
+{
+    int neg_n, neg_d, neg_q;
+    uint64_t nh, nl, dd, uq, ur;
+    if (d == 0) return 0;
+    if (hi == (uint64_t)((int64_t)lo >> 63)) {
+        int64_t n = (int64_t)lo, dv = (int64_t)d;
+        if (dv == -1 && n == INT64_MIN) return 0;      /* -2^63 / -1 overflows */
+        *q = (uint64_t)(n / dv);
+        *r = (uint64_t)(n % dv);
+        return 1;
+    }
+    neg_n = (int64_t)hi < 0;
+    neg_d = (int64_t)d < 0;
+    nh = hi; nl = lo; dd = d;
+    if (neg_n) { nl = ~nl + 1; nh = ~nh + (nl == 0); }  /* 128-bit two's-complement negate */
+    if (neg_d) dd = ~d + 1;
+    if (!divu128_64(nh, nl, dd, &uq, &ur)) return 0;
+    neg_q = neg_n ^ neg_d;
+    if (neg_q ? uq > ((uint64_t)1 << 63) : uq > (uint64_t)INT64_MAX) return 0;
+    *q = neg_q ? ~uq + 1 : uq;
+    *r = neg_n ? ~ur + 1 : ur;                          /* the remainder takes the dividend's sign */
+    return 1;
+}
+
 /* SSE scalar and packed lane operations. The lane type picks the overload where C has no overloading. */
 static inline float sse_minf(float a, float b) { return a < b ? a : b; }
 static inline float sse_maxf(float a, float b) { return a > b ? a : b; }
@@ -481,6 +698,132 @@ static inline int sse_movmskps(const XMM *x)
 static inline int sse_movmskpd(const XMM *x)
 {
     return (int)((x->u64[0] >> 63) & 1) | (int)((x->u64[1] >> 63) & 1) << 1;
+}
+
+/* VPMOVMSKB with a 256-bit source: 32 sign bits, the low half's first. */
+static inline uint32_t sse_movmskb_32(const XMM *lo, const XMM *hi)
+{
+    uint32_t m = 0;
+    for (int i = 0; i < 16; i++) {
+        m |= (uint32_t)((lo->u8[i] >> 7) & 1) << i;
+        m |= (uint32_t)((hi->u8[i] >> 7) & 1) << (16 + i);
+    }
+    return m;
+}
+
+/* PCMPISTRI: compare two implicit-length strings of 8-bit elements and return the index the instruction writes to
+ * ECX. The two operands have distinct roles, and getting them the wrong way round is invisible with random data
+ * because a match is rare either way - the point of this comment is that the roles were measured against the
+ * hardware, not guessed:
+ *
+ *   - equal any and ranges ask "which elements of the SECOND string occur in (or fall inside a range of)
+ *     elements of the first", so the result has one bit per element of the second string.
+ *   - equal each walks the register position by position. A position where both strings have ended counts as equal
+ *     (two terminators match); a position past only one of them does not; inside the overlap the bytes must be
+ *     equal. So an empty string against a non-empty one sets every bit from the longer length upwards.
+ *   - equal ordered searches the FIRST string (the needle, whose null bounds it) inside the SECOND string (the
+ *     haystack). A match at offset j needs the needle's elements to equal haystack[j..], limited to the bytes that
+ *     still fit in the register (16 - j). An empty needle therefore reports a match at every offset.
+ *
+ * imm8[5:4] then turns that result into IntRes2 - positive, negative, or the same masked to the valid elements.
+ * The valid elements are those of the second string for every mode except equal each, which is always fully valid.
+ * Masked negative is normally the complement of the positive result intersected with those valid elements. Equal
+ * each is the exception: its masked negative is NOT that complement. It keeps the both-ended positions (which the
+ * positive result counts as matches) while dropping the equal bytes and the positions where only one string has
+ * ended, which is what the hardware does; it was derived from a probe that calls _mm_cmpistri/_mm_cmpistrm over
+ * every imm8 and every (length1, length2) pair, and that probe is the regression gate for this function. imm8[6]
+ * picks the first or the last set bit as the index.
+ *
+ * The flags are the instruction's own, not the arithmetic ones: CF is "IntRes2 is non-zero", ZF says the second
+ * string contained a null, SF says the first did, OF is IntRes2[0], and AF and PF are cleared.
+ *
+ * Only the 8-bit element size is implemented: imm8[1:0] = 01 selects the word form, which shares this structure
+ * but appears nowhere in these images (every site is the CRT's byte-oriented strchr/strrchr/strspn/strstr), so the
+ * lifter turns it into a TODO rather than translating it half-way. */
+static inline uint32_t sse_pcmpistri(CPU *c, XMM a, XMM b, unsigned imm)
+{
+    unsigned res1 = 0, res2, valid, each_past = 0;
+    int len1 = 16, len2 = 16, i, j, each = 0, ordered = 0;
+
+    for (i = 0; i < 16; i++) if (a.u8[i] == 0) { len1 = i; break; }
+    for (j = 0; j < 16; j++) if (b.u8[j] == 0) { len2 = j; break; }
+
+    switch ((imm >> 2) & 3) {
+    case 0:   /* equal any: one result bit per element of the second string */
+        valid = (1u << len2) - 1;
+        for (j = 0; j < len2; j++)
+            for (i = 0; i < len1; i++)
+                if (b.u8[j] == a.u8[i]) { res1 |= 1u << j; break; }
+        break;
+    case 1:   /* ranges: pairs of the first string bound each element of the second */
+        valid = (1u << len2) - 1;
+        for (j = 0; j < len2; j++)
+            for (i = 0; i + 1 < len1; i += 2)
+                if (a.u8[i] <= b.u8[j] && b.u8[j] <= a.u8[i + 1]) { res1 |= 1u << j; break; }
+        break;
+    case 2:   /* equal each: overlap compares bytes, shared "past the end" positions match, mixed ones do not */
+    {
+        int n = len1 < len2 ? len1 : len2;
+        int m = len1 > len2 ? len1 : len2;
+        valid = 0xFFFFu;
+        each = 1;
+        /* The positions from the longer string's end onwards are past BOTH strings, and two terminators count as a
+         * match. Masked negative is the one polarity that does not follow from the others: it drops the equal
+         * bytes and the positions where only one string has ended, and keeps these both-ended positions. */
+        each_past = ~((1u << m) - 1) & 0xFFFFu;
+        for (i = 0; i < n; i++)
+            if (a.u8[i] == b.u8[i]) res1 |= 1u << i;
+        res1 |= each_past;
+        break;
+    }
+    default:  /* equal ordered: the first string searched inside the second */
+        ordered = 1;
+        valid = (1u << len2) - 1;
+        for (j = 0; j < 16; j++) {
+            /* The needle elements that this offset can still show are the ones inside the register window, and
+             * they must also lie inside the haystack's valid bytes - a match that runs past the haystack's null
+             * is not a match. An empty needle matches everywhere. */
+            int n = 16 - j;
+            if (n > len1) n = len1;
+            if (n > 0) {
+                if (j + n > len2) continue;
+                for (i = 0; i < n; i++) if (b.u8[i + j] != a.u8[i]) break;
+                if (i < n) continue;
+            }
+            res1 |= 1u << j;
+        }
+        break;
+    }
+
+    switch ((imm >> 4) & 3) {
+    case 0:  res2 = res1; break;
+    case 1:  res2 = ~res1 & 0xFFFFu; break;
+    case 2:
+        /* An empty needle in equal ordered matches every offset, including those past the haystack's null, so the
+         * masked positive is the full result rather than the result limited to the haystack's valid elements. */
+        res2 = (ordered && len1 == 0) ? res1 : (res1 & valid);
+        break;
+    default:
+        /* Plain masked negative works for every mode but two special shapes. Equal each keeps its both-ended lanes
+         * even though the positive result counts them as matches (so negating it would clear them). Equal ordered
+         * with an empty needle has a full positive result, so its masked negative is the complement of the valid
+         * elements, not of the result. */
+        if (each)              res2 = (((~res1) & ((1u << len2) - 1)) | each_past);
+        else if (ordered && len1 == 0) res2 = (~valid) & 0xFFFFu;
+        else                   res2 = ~res1 & valid;
+        break;
+    }
+
+    c->cf = res2 != 0;
+    c->zf = len2 != 16;
+    c->sf = len1 != 16;
+    c->of = res2 & 1u;
+    c->af = 0;
+    c->pf = 0;
+    if (!res2) return 16;
+    if (imm & 0x40) { for (i = 15; i >= 0; i--) if (res2 >> i & 1) return (uint32_t)i; }
+    else            { for (i = 0; i < 16; i++)   if (res2 >> i & 1) return (uint32_t)i; }
+    return 16;
 }
 
 /* UCOMISS / COMISS / UCOMISD / COMISD: ZF, PF, CF as the hardware sets them; OF, SF, AF cleared. */
