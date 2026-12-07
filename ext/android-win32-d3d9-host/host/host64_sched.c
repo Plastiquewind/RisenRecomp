@@ -131,6 +131,14 @@ void void_sched64_yield(void) {
     if (g_next_ticket - g_serving > 1) { gil_release(); gil_acquire(); }
     hm_unlock(&g_m);
 }
+/* From a host thread that never holds the guest lock (an audio callback): the waiters' counts cannot be read safely
+ * there, so it always wakes them. The caller has already published its change. */
+void void_sched64_notify_async(void) {
+    if (!g_init) return;
+    hm_lock(&g_m);
+    state_changed();
+    hm_unlock(&g_m);
+}
 void void_sched64_notify_key(uint64_t key) {
     if (g_watch_all || g_watch[watch_bucket(key)]) void_sched64_notify();
 }
@@ -153,12 +161,7 @@ int void_sched64_wait_keys(int (*ready)(void *), void *arg, uint64_t timeout_ms,
     hm_lock(&g_m);
     for (;;) {
         if (ready(arg)) { hm_unlock(&g_m); watch(keys, nkeys, -1); return 1; }
-        uint64_t left = 0;
-        if (timed) {
-            uint64_t n = now_ms();
-            if (n >= deadline) { hm_unlock(&g_m); watch(keys, nkeys, -1); return 0; }
-            left = deadline - n;
-        }
+        if (timed && now_ms() >= deadline) { hm_unlock(&g_m); watch(keys, nkeys, -1); return 0; }
         g_nblocked++; if (timed) g_ntimed++;
         uint64_t gen = g_state;
         gil_release();

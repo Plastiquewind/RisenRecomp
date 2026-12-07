@@ -222,6 +222,7 @@ void void_sched64_notify(void);
  * such thing: a change nobody waits for then wakes nobody. */
 int void_sched64_wait_keys(int (*ready)(void *), void *arg, uint64_t timeout_ms, const uint64_t *keys, int nkeys);
 void void_sched64_notify_key(uint64_t key);
+void void_sched64_notify_async(void);              /* the same from a host thread outside the guest lock */
 void void_sched64_yield(void);
 void void_sched64_preempt(void);
 void void_sched64_contended(void);              /* RECOMP_CONTENDED: a LOCK CMPXCHG failed */
@@ -238,6 +239,10 @@ struct void_hthread *void_handle64_thread(uint64_t handle);
 
 /* FMOD without an audio device (host64_fmod.c). */
 void void_fmod64_register(void);
+void void_audio64_register(void);                 /* winmm and msacm32 for an audio library, and the WASAPI device */
+uint64_t void_audio64_enumerator(void);          /* a new IMMDeviceEnumerator (CoCreateInstance), 0 when out of memory */
+int void_audio64_is_enumerator(const uint8_t *clsid);   /* CLSID_MMDeviceEnumerator */
+void void_files64_set_event_async(uint64_t handle);   /* SetEvent from a host thread */
 /* A guest path as a host path (host64_files.c); 0 when it lies outside the mapped folders. */
 int void_files64_resolve(const char *guest, char *host, size_t cap);
 

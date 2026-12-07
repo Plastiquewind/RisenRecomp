@@ -105,7 +105,14 @@ static int64_t void_host64_boot(const host64_boot_t *b) {
     void_user32_64_register();
     void_ole64_register();
     void_files64_register();
-    void_fmod64_register();
+    /* The FMOD stand-in only when the game's fmod.dll is not lifted: a lifted one mixes for itself and plays through
+     * the WASAPI device of host64_audio.c, and shims would take its exports' place. */
+    {
+        int lifted = 0;
+        for (size_t i = 0; i < NMODS; i++) if (!boot_strcmp_ci(mods[i].file, "fmod.dll")) lifted = 1;
+        if (!lifted) void_fmod64_register();
+    }
+    void_audio64_register();
     void_d3d9_64_register();
     void_d3dx64_register();
     void_fx64_register();

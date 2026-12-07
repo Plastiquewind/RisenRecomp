@@ -24,6 +24,7 @@
 #include "../host/host64_user32.c"
 #include "../host/host64_ole.c"
 #include "../host/host64_files.c"
+#include "../host/host64_audio.c"
 #include "../host/host64_fmod.c"
 #include "../host/host64_d3d9.c"
 #include "../host/host64_d3dx.c"

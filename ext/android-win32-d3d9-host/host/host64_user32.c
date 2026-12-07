@@ -664,6 +664,7 @@ static void a_GetUserNameA(CPU *c) {
 static void a_RegOpenKeyExA(CPU *c) { c->rax = 2; }             /* ERROR_FILE_NOT_FOUND: no registry yet */
 static void a_RegCreateKeyExA(CPU *c) { c->rax = 5; }           /* ERROR_ACCESS_DENIED */
 static void a_RegSetValueExA(CPU *c) { c->rax = 6; }            /* ERROR_INVALID_HANDLE */
+static void a_RegCloseKey(CPU *c) { c->rax = 0; }
 
 void void_user32_64_register(void) {
     static const struct { const char *dll, *name; void_shim64_fn fn; } t[] = {
@@ -712,6 +713,8 @@ void void_user32_64_register(void) {
         {"gdi32.dll", "SetTextAlign", g_Prev0}, {"gdi32.dll", "SetTextColor", g_Prev0},
         {"gdi32.dll", "BitBlt", u_One}, {"gdi32.dll", "StretchBlt", u_One},
         {"advapi32.dll", "GetUserNameA", a_GetUserNameA}, {"advapi32.dll", "RegOpenKeyExA", a_RegOpenKeyExA},
+        {"advapi32.dll", "RegCloseKey", a_RegCloseKey}, {"advapi32.dll", "RegQueryValueExA", a_RegSetValueExA},
+        {"advapi32.dll", "RegEnumKeyExA", a_RegSetValueExA}, {"advapi32.dll", "RegQueryInfoKeyA", a_RegSetValueExA},
         {"advapi32.dll", "RegCreateKeyExA", a_RegCreateKeyExA}, {"advapi32.dll", "RegSetValueExA", a_RegSetValueExA},
     };
     (void)u_MessageBox;

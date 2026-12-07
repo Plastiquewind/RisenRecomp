@@ -55,6 +55,7 @@ static void host64_log(const char *format, ...) {
 #include "host64_user32.c"
 #include "host64_ole.c"
 #include "host64_files.c"
+#include "host64_audio.c"
 #include "host64_fmod.c"
 #include "host64_d3d9.c"
 #include "host64_d3dx.c"

@@ -194,7 +194,7 @@ void void_modules64_register(void) {
     static const struct { const char *name; void_shim64_fn fn; } t[] = {
         {"GetModuleHandleW", k_GetModuleHandleW}, {"GetModuleHandleA", k_GetModuleHandleA},
         {"GetModuleHandleExW", k_GetModuleHandleExW}, {"GetModuleFileNameW", k_GetModuleFileNameW}, {"GetModuleFileNameA", k_GetModuleFileNameA},
-        {"GetProcAddress", k_GetProcAddress}, {"LoadLibraryExW", k_LoadLibraryExW}, {"LoadLibraryA", k_LoadLibraryA}, {"LoadLibraryExA", k_LoadLibraryA}, {"FreeLibrary", k_FreeLibrary},
+        {"GetProcAddress", k_GetProcAddress}, {"LoadLibraryExW", k_LoadLibraryExW}, {"LoadLibraryW", k_LoadLibraryExW}, {"LoadLibraryA", k_LoadLibraryA}, {"LoadLibraryExA", k_LoadLibraryA}, {"FreeLibrary", k_FreeLibrary},
         {"RtlPcToFileHeader", k_RtlPcToFileHeader},
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register("kernel32.dll", t[i].name, t[i].fn);

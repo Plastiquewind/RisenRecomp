@@ -708,6 +708,14 @@ static void f_SetEvent(CPU *c) {
     o->signaled = 1; c->rax = 1;
     void_sched64_notify_key((uint64_t)(uintptr_t)o);
 }
+/* SetEvent from a host thread (an audio device's callback). Waiters test events under the scheduler's mutex, which
+ * void_sched64_notify_async takes after the store, so the signal is either seen by the test or wakes the waiter. */
+void void_files64_set_event_async(uint64_t h) {
+    obj_t *o = obj_get(h);
+    if (!o || o->type != OBJ_EVENT) return;
+    __atomic_store_n(&o->signaled, 1, __ATOMIC_SEQ_CST);
+    void_sched64_notify_async();
+}
 static void f_ResetEvent(CPU *c) { obj_t *o = obj_get(A0(c)); if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; } o->signaled = 0; c->rax = 1; }
 static void f_PulseEvent(CPU *c) {                           /* wake the waiters now, leave it unsignalled */
     obj_t *o = obj_get(A0(c));

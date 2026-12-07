@@ -121,6 +121,11 @@ static void o_CoCreateInstance(CPU *c) {                       /* rclsid, outer,
         c->rax = g_dxdiag ? 0 : E_OUTOFMEMORY_;
         return;
     }
+    if (pv && void_audio64_is_enumerator(clsid)) {           /* the audio endpoints (host64_audio.c) */
+        *pv = void_audio64_enumerator();
+        c->rax = *pv ? 0 : E_OUTOFMEMORY_;
+        return;
+    }
     if (pv) *pv = 0;
     c->rax = REGDB_E_CLASSNOTREG_;
 }
@@ -168,6 +173,7 @@ static void o_VariantClear(CPU *c) {                           /* #9: VT_BSTR (8
 /* ---- wsock32, xinput ---- */
 static void o_WsaNotReady(CPU *c) { c->rax = 10091; }          /* WSASYSNOTREADY */
 static void o_SocketError(CPU *c) { c->rax = (uint32_t)-1; }
+static void o_HostNotFound(CPU *c) { c->rax = 11001; }        /* WSAHOST_NOT_FOUND */
 /* XInputGetState (xinput1_4 ordinal 2) for user 0: the pad a platform backend reports through void_input64_gamepad,
  * as XINPUT_STATE { DWORD packet; XINPUT_GAMEPAD { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } }. A platform
  * thread writes, a guest thread reads: one spin lock covers the few words. */
@@ -207,7 +213,7 @@ void void_ole64_register(void) {
         {"ole32.dll", "CoInitialize", o_Zero}, {"ole32.dll", "CoInitializeEx", o_Zero}, {"ole32.dll", "CoUninitialize", o_Zero},
         {"ole32.dll", "PropVariantClear", o_Zero},
         {"ole32.dll", "CoCreateGuid", o_CoCreateGuid}, {"ole32.dll", "StringFromGUID2", o_StringFromGUID2},
-        {"ole32.dll", "IIDFromString", o_IIDFromString}, {"ole32.dll", "CoCreateInstance", o_CoCreateInstance},
+        {"ole32.dll", "IIDFromString", o_IIDFromString}, {"ole32.dll", "CLSIDFromString", o_IIDFromString}, {"ole32.dll", "CoCreateInstance", o_CoCreateInstance},
         {"ole32.dll", "CoTaskMemFree", o_CoTaskMemFree}, {"ole32.dll", "CoTaskMemAlloc", o_CoTaskMemAlloc},
         {"oleaut32.dll", "#2", o_SysAllocString}, {"oleaut32.dll", "#4", o_SysAllocStringLen},
         {"oleaut32.dll", "#6", o_SysFreeString}, {"oleaut32.dll", "#7", o_SysStringLen},
@@ -220,6 +226,10 @@ void void_ole64_register(void) {
         {"wsock32.dll", "#16", o_SocketError}, {"wsock32.dll", "#52", o_Zero}, {"wsock32.dll", "#51", o_Zero},
         {"wsock32.dll", "#9", o_Zero}, {"wsock32.dll", "#12", o_SocketError}, {"wsock32.dll", "#4", o_SocketError},
         {"wsock32.dll", "#3", o_SocketError}, {"wsock32.dll", "#23", o_SocketError},
+        /* ws2_32: the same answers; an audio library uses sockets only for its remote profiler */
+        {"ws2_32.dll", "#1", o_SocketError}, {"ws2_32.dll", "#13", o_SocketError}, {"ws2_32.dll", "#18", o_SocketError},
+        {"ws2_32.dll", "#21", o_SocketError}, {"ws2_32.dll", "#22", o_SocketError}, {"ws2_32.dll", "#116", o_Zero},
+        {"ws2_32.dll", "WSAIoctl", o_SocketError}, {"ws2_32.dll", "getaddrinfo", o_HostNotFound}, {"ws2_32.dll", "freeaddrinfo", o_Zero},
         {"xinput1_4.dll", "#2", o_XInputGetState},               /* XInputGetState */
     };
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register(t[i].dll, t[i].name, t[i].fn);
