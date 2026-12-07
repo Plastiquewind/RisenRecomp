@@ -64,14 +64,19 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
 
 int main(int argc, char **argv) {
     AddVectoredExceptionHandler(1, on_fault);
-    if (argc < 2) { fprintf(stderr, "usage: host64_runner <folder of rebased images> [command line]\n"); return 1; }
-    const char *game = getenv("RISEN_DIR"), *data = getenv("HOST64_DATA");
+    /* HOST64_GAME: the install; HOST64_GUEST_CWD: the working directory the game expects, under C:\Games\Game. */
+    const char *game = getenv("HOST64_GAME"), *data = getenv("HOST64_DATA"), *cwd = getenv("HOST64_GUEST_CWD");
+    if (argc < 2 || !game) {
+        fprintf(stderr, "usage: HOST64_GAME=<install> host64_runner <folder of rebased images> [command line]\n");
+        return 1;
+    }
     host64_boot_t b = {
         .images = argv[1],
-        .command_line = argc > 2 ? argv[2] : "risen.exe",
-        .game_host = game ? game : "C:/Program Files (x86)/Steam/steamapps/common/Risen",   /* the install */
+        .command_line = argc > 2 ? argv[2] : "game.exe",
+        .game_host = game,
         .data_host = data ? data : "h64_data",                                              /* a scratch profile */
-        .game_guest = "C:\\Games\\Risen", .data_guest = "C:\\Users\\player", .cwd_guest = "C:\\Games\\Risen\\bin",
+        .game_guest = "C:\\Games\\Game", .data_guest = "C:\\Users\\player",
+        .cwd_guest = cwd ? cwd : "C:\\Games\\Game",
         .trace = getenv("HOST64_TRACE") != NULL };
     return void_host64_boot(&b) < 0 ? 1 : 0;
 }

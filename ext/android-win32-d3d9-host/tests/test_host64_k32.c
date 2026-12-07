@@ -73,10 +73,10 @@ int main(void) {
     CHECK(call(I_QPC, qp, 0, 0, 0) == 1 && *(uint64_t *)(recomp_guest_base + qp) != 0);
     CHECK(call(I_QPC, 0, 0, 0, 0) == 0);
 
-    void_process64_set_command_line("risen.exe -x");
+    void_process64_set_command_line("game.exe -x");
     uint64_t w = call(I_CMDW, 0, 0, 0, 0), a = call(I_CMDA, 0, 0, 0, 0);
     CHECK(w && ((uint16_t *)(recomp_guest_base + w))[5] == '.' && ((uint16_t *)(recomp_guest_base + w))[12] == 0);
-    CHECK(a && !strcmp((char *)recomp_guest_base + a, "risen.exe -x") && call(I_CMDW, 0, 0, 0, 0) == w);
+    CHECK(a && !strcmp((char *)recomp_guest_base + a, "game.exe -x") && call(I_CMDW, 0, 0, 0, 0) == w);
     CHECK(call(I_IPF, 10, 0, 0, 0) == 1 && call(I_IPF, 99, 0, 0, 0) == 0);
 
     call(I_EXIT, 7, 0, 0, 0);
