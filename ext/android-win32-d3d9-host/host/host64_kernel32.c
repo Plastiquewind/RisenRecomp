@@ -98,9 +98,8 @@ static void k_HeapReAlloc(CPU *c) {
 }
 
 /* ---- critical sections and fibre-local storage ----
- * CRITICAL_SECTION (40 bytes): LockCount +8 (-1 free), RecursionCount +12, OwningThread +16. The host has one guest
- * thread running at a time so far, so there is nothing to block on: a section records its owner and depth, and
- * Enter on a section owned by another thread is reported instead of deadlocking silently. */
+ * CRITICAL_SECTION (40 bytes): LockCount +8 (-1 free), RecursionCount +12, OwningThread +16, changed only by these
+ * shims under the host lock. Enter on a section another thread owns spins briefly, then waits on the section. */
 static void k_InitializeCriticalSection(CPU *c) {
     uint8_t *p = (uint8_t *)gp(A0(c), 40);
     if (!p) { set_last_error(ERROR_INVALID_PARAMETER); c->rax = 0; return; }
@@ -122,10 +121,23 @@ static void cs_take(uint8_t *p, uint64_t me) {
     lock++; rec++;
     memcpy(p + 8, &lock, 4); memcpy(p + 12, &rec, 4); memcpy(p + 16, &owner, 8);
 }
+/* A section held by another thread is usually released within microseconds, so the waiter first spins with the host
+ * lock dropped (as Windows spins before it sleeps), watching the owner word, and only then sleeps. */
 static void cs_enter(uint8_t *p) {
     cs_wait w = { p, rd_gs32(TEB64_TID) };
     uint64_t key = (uint64_t)(uintptr_t)p;
-    if (!cs_free_for(&w)) void_sched64_wait_keys(cs_free_for, &w, UINT64_MAX, &key, 1);
+    if (!cs_free_for(&w)) {
+        int depth = void_host64_unlock_all();
+        for (int i = 0; i < 4000 && __atomic_load_n((uint64_t *)(p + 16), __ATOMIC_RELAXED); i++) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+            __asm__ __volatile__("pause");
+#endif
+        }
+        void_host64_relock(depth);
+        if (!cs_free_for(&w)) void_sched64_wait_keys(cs_free_for, &w, UINT64_MAX, &key, 1);
+    }
     cs_take(p, w.me);
 }
 static int cs_leave(uint8_t *p) {                               /* returns 1 when the section became free */

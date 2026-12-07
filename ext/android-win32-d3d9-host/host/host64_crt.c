@@ -249,11 +249,31 @@ static void crt_terminate(CPU *c) { (void)c; void_host64_fatal("std::terminate c
 static void crt_purecall(CPU *c) { (void)c; void_host64_fatal("pure virtual function called"); }
 static void crt_nop(CPU *c) { (void)c; }
 
-/* ---- OpenMP locks (single guest thread: a lock is a flag word) ---- */
+/* ---- OpenMP locks: a flag word, changed only by these shims (under the host lock); a held lock is waited for ---- */
+static int omp_free(void *a) { return crt_rd64(*(uint64_t *)a) == 0; }
 static void omp_init_lock(CPU *c) { crt_wr64(A0(c), 0); }
-static void omp_set_lock(CPU *c) { if (crt_rd64(A0(c))) void_host64_fatal("omp lock would block"); crt_wr64(A0(c), 1); }
-static void omp_unset_lock(CPU *c) { crt_wr64(A0(c), 0); }
+static void omp_set_lock(CPU *c) {
+    uint64_t a = A0(c), key = a;
+    if (!omp_free(&a)) void_sched64_wait_keys(omp_free, &a, UINT64_MAX, &key, 1);
+    crt_wr64(a, 1);
+}
+static void omp_unset_lock(CPU *c) { crt_wr64(A0(c), 0); void_sched64_notify_key(A0(c)); }
 static void omp_test_lock(CPU *c) { if (crt_rd64(A0(c))) { c->rax = 0; return; } crt_wr64(A0(c), 1); c->rax = 1; }
+/* The one unnamed OpenMP critical section: recursive, held by a thread id. */
+static uint32_t g_omp_owner, g_omp_depth;
+static int omp_crit_free(void *a) { (void)a; return !g_omp_owner; }
+static void omp_enter_critsect(CPU *c) {
+    (void)c;
+    uint32_t me = void_thread64_current() ? void_thread64_current()->tid : 1;
+    if (g_omp_owner == me) { g_omp_depth++; return; }
+    uint64_t key = (uint64_t)(uintptr_t)&g_omp_owner;
+    if (g_omp_owner) void_sched64_wait_keys(omp_crit_free, NULL, UINT64_MAX, &key, 1);
+    g_omp_owner = me; g_omp_depth = 1;
+}
+static void omp_leave_critsect(CPU *c) {
+    (void)c;
+    if (g_omp_depth && !--g_omp_depth) { g_omp_owner = 0; void_sched64_notify_key((uint64_t)(uintptr_t)&g_omp_owner); }
+}
 
 void void_crt64_register(void) {
     static const char *const rt = "api-ms-win-crt-runtime-l1-1-0.dll";
@@ -287,7 +307,7 @@ void void_crt64_register(void) {
         {"vcomp140.dll", "omp_init_lock", omp_init_lock}, {"vcomp140.dll", "omp_destroy_lock", omp_unset_lock},
         {"vcomp140.dll", "omp_set_lock", omp_set_lock}, {"vcomp140.dll", "omp_unset_lock", omp_unset_lock},
         {"vcomp140.dll", "omp_test_lock", omp_test_lock},
-        {"vcomp140.dll", "_vcomp_enter_critsect", crt_nop}, {"vcomp140.dll", "_vcomp_leave_critsect", crt_nop},
+        {"vcomp140.dll", "_vcomp_enter_critsect", omp_enter_critsect}, {"vcomp140.dll", "_vcomp_leave_critsect", omp_leave_critsect},
     };
     (void)rt;
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) void_shim64_register(t[i].dll, t[i].name, t[i].fn);

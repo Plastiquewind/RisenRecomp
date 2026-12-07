@@ -209,10 +209,23 @@ uint64_t void_modules64_resolve(const char *dll, const char *name);
 uint64_t void_hle64_dynamic(const char *dll, const char *name);
 /* Direct3D 9 (host64_d3d9.c): Direct3DCreate9 and the guest's COM objects over the native bridge. */
 void void_d3d9_64_register(void);
-/* ---- guest threads (host64_sched.c) ----
- * One guest thread runs at a time. Blocking is "wait until ready(arg) is true" (tested with the guest lock held, so
- * it may read any guest or host64 state but must not call the scheduler); whatever could make a predicate true calls
- * void_sched64_notify(). Timeouts are in milliseconds, UINT64_MAX waits forever. */
+/* ---- guest threads and the host lock (host64_sched.c) ----
+ * Guest threads run lifted code in parallel. Host state is guarded by one recursive host lock: dispatch() holds it
+ * around every shim and void_call_guest64 drops it for the guest call. Blocking is "wait until ready(arg) is true"
+ * (tested with the host lock held, so it may read any guest or host64 state but must not call the scheduler);
+ * whatever could make a predicate true calls void_sched64_notify(). Timeouts are in milliseconds, UINT64_MAX waits
+ * forever. */
+uint64_t void_host64_lock(void);                 /* recursive; returns ns waited when HOST64_GATES is on, else 0 */
+void void_host64_unlock(void);
+int void_host64_unlock_all(void);                /* releases every level this thread holds; returns how many */
+void void_host64_relock(int depth);              /* takes the lock back at that depth (0: nothing) */
+int void_host64_locked(void);                    /* this thread's depth, 0 when it does not hold the lock */
+uint64_t void_host64_now_ns(void);
+uint64_t void_host64_lock_wait_ns(void);         /* time all threads waited for the lock since the last call */
+extern int void_host64_gates;                    /* HOST64_GATES: per-shim calls and lock times */
+void void_dispatch64_gates_report(void (*log)(const char *line));
+uint64_t void_dispatch64_imports(void);          /* imports called so far, all threads (approximate while running) */
+void void_dispatch64_thread_end(CPU *c);         /* frees the thread's dispatch cache */
 struct void_hthread;
 void void_sched64_register(void);                /* CreateThread, Sleep, ...: after void_sched64_init */
 void void_sched64_init(void);                    /* the calling thread becomes the first guest thread */
@@ -222,13 +235,10 @@ void void_sched64_notify(void);
  * such thing: a change nobody waits for then wakes nobody. */
 int void_sched64_wait_keys(int (*ready)(void *), void *arg, uint64_t timeout_ms, const uint64_t *keys, int nkeys);
 void void_sched64_notify_key(uint64_t key);
-void void_sched64_notify_async(void);              /* the same from a host thread outside the guest lock */
-void void_sched64_yield(void);
-void void_sched64_preempt(void);
-void void_sched64_contended(void);              /* RECOMP_CONTENDED: a LOCK CMPXCHG failed */
+void void_sched64_notify_async(void);              /* the same from a host thread that does not hold the host lock */
+void void_sched64_yield(void);                     /* drops the host lock across the yield */
 void void_sched64_sleep(uint32_t ms);
 extern int void_sched64_multi;                   /* more than one guest thread is alive */
-extern unsigned void_sched64_ticks;              /* guest calls since the last preemption check */
 /* Called for every new thread (attach 1) and every ending one (attach 0): the harness runs DllMain from here. */
 extern void (*void_sched64_thread_hook)(void_thread64_t *t, int attach);
 int void_hthread_exited(const struct void_hthread *h);
@@ -260,7 +270,7 @@ int void_hlsl_preprocess(const char *source, size_t size,
     unsigned include_count, char **text, size_t *text_size, char **messages);
 
 /* The import sentinel the shim now running was called through: lets one shim serve many imports (COM method tables). */
-uint64_t void_dispatch64_import_target(void);
+uint64_t void_dispatch64_import_target(CPU *c);
 
 /* Resolve an import that no shim answers to the export of a lifted module (cross-module call). Returns the guest
  * address, or 0. Set before void_hle64_bind. */

@@ -263,6 +263,25 @@ static size_t file_pread(obj_t *o, int64_t off, uint8_t *dst, size_t n) {
     return done;
 #endif
 }
+/* A large read goes straight into guest memory without the host lock, so a thread streaming data does not hold up
+ * every other thread's shims for the length of the read. The handle stays valid: closing a handle another thread is
+ * reading from is a bug on Windows too. */
+static size_t file_pread_unlocked(obj_t *o, int64_t off, uint8_t *dst, size_t n) {
+#ifdef _WIN32
+    return file_pread(o, off, dst, n);
+#else
+    file_sync(o);
+    int fd = fileno(o->f), depth = void_host64_unlock_all();
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, dst + done, n - done, (off_t)(off + (int64_t)done));
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+        done += (size_t)r;
+    }
+    void_host64_relock(depth);
+    return done;
+#endif
+}
 static size_t file_read(obj_t *o, uint8_t *dst, size_t n) {
     size_t done = 0;
     while (done < n) {
@@ -275,7 +294,7 @@ static size_t file_read(obj_t *o, uint8_t *dst, size_t n) {
             continue;
         }
         if (n - done >= RBUF_SIZE || (!o->rbuf && !(o->rbuf = (uint8_t *)malloc(RBUF_SIZE)))) {   /* large: straight in */
-            size_t r = file_pread(o, at, dst + done, n - done);
+            size_t r = file_pread_unlocked(o, at, dst + done, n - done);
             o->pos += (int64_t)r; done += r;
             break;
         }

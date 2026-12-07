@@ -120,6 +120,7 @@ void void_thread64_destroy(void_thread64_t *t) {
     }
     if (t->teb) void_vm64_free(t->teb);
     if (t->stack_alloc) void_vm64_free(t->stack_alloc);
+    if (t->cpu) void_dispatch64_thread_end(t->cpu);
 #ifdef _MSC_VER
     _aligned_free(t->cpu);
 #else

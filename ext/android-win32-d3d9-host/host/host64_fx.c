@@ -1338,7 +1338,7 @@ static void fxe_end_block_traced(CPU *c) { fxe_trace_slot("EndParameterBlock", c
 static void fxe_apply_block(CPU *c) { fxe_trace_slot("ApplyParameterBlock", c); c->rax = DX_OK; }
 static void fxe_set_raw_value(CPU *c) { fxe_trace_slot("SetRawValue", c); c->rax = DX_OK; }
 static void fxe_unhandled(CPU *c) {                             /* a slot the model does not answer yet, named by its sentinel */
-    fprintf(stderr, "[fx] unhandled effect method (sentinel %llx)\n", (unsigned long long)void_dispatch64_import_target());
+    fprintf(stderr, "[fx] unhandled effect method (sentinel %llx)\n", (unsigned long long)void_dispatch64_import_target(c));
     c->rax = 0x80004001u;                                       /* E_NOTIMPL */
 }
 

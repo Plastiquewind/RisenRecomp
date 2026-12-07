@@ -225,15 +225,17 @@ static void install_fault_handler(void) {
     sigaction(SIGBUS, &sa, NULL);
 }
 
+static void heartbeat_line(const char *line) { host64_log("%s", line); }
 /* Progress while the game loads: the import count says whether the guest is working or waiting. */
 static void *heartbeat(void *unused) {
     (void)unused;
     unsigned long long last = 0;
     for (;;) {
         sleep(10);
-        unsigned long long now = n_imports;
+        unsigned long long now = void_dispatch64_imports();
         host64_log("[host] %llu imports (+%llu in 10 s)", now, now - last);
         last = now;
+        if (void_host64_gates) void_dispatch64_gates_report(heartbeat_line);
         if (getenv("HOST64_HIST")) {                       /* the newest guest call targets: where the guest is spending its time */
             uint64_t h[64];
             int n = void_dispatch64_history(h, 64);

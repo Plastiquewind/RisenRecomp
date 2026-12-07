@@ -229,7 +229,7 @@ static int adapter_modes(unsigned kind, d3d_obj *o, unsigned slot, const uint64_
 
 static void com_thunk(CPU *c) {
     unsigned kind, slot;
-    if (!slot_get(void_dispatch64_import_target(), &kind, &slot)) void_host64_fatal("Direct3D 9: unknown method sentinel");
+    if (!slot_get(void_dispatch64_import_target(c), &kind, &slot)) void_host64_fatal("Direct3D 9: unknown method sentinel");
     d3d_obj *o = find_obj(c->rcx);
     if (!o) {
         fprintf(stderr, "[d3d9] %s slot %u called on 0x%llx, which is not an object\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)c->rcx);
@@ -262,7 +262,12 @@ static void com_thunk(CPU *c) {
     if (kind == KIND_DEVICE && slot == SLOT_SETNPATCH) a[0] = c->xmm[1].u64[0] & 0xFFFFFFFFull;
     /* Present(src, dst, hDestWindowOverride, dirty): the guest's window handle means nothing to the native side, which
      * has one surface and refuses an override. A game names its own window here, so dropping it changes nothing. */
-    if ((kind == KIND_DEVICE && slot == 17) || (slot == 3 && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DSwapChain9"))) a[2] = 0;
+    static int swapchain_kind = -2;                            /* looked up once: this runs on every Direct3D call */
+    if (swapchain_kind == -2) {
+        swapchain_kind = -1;
+        for (unsigned k = 0; k < NKINDS; k++) if (!strcmp(dxvk64_interfaces[k].name, "IDirect3DSwapChain9")) swapchain_kind = (int)k;
+    }
+    if ((kind == KIND_DEVICE && slot == 17) || (slot == 3 && (int)kind == swapchain_kind)) a[2] = 0;
     g_d3d_call.kind = kind; g_d3d_call.slot = slot; memcpy(g_d3d_call.args, a, sizeof g_d3d_call.args);
     uint64_t r;
     d3d_traced(kind, slot);                                    /* reads HOST64_TRACE_D3D once */
