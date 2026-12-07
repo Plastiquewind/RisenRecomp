@@ -77,7 +77,9 @@ def main():
     # ARMv8.2: the LSE atomics inline, as the 32-bit build (every 64-bit Android SoC since 2018).
     common = [TARGET, "-march=armv8.2-a", f"-O{args.opt}", "-fno-strict-aliasing", "-fwrapv", "-fvisibility=hidden",
               "-fPIC", "-ffp-contract=off", "-fno-math-errno", "-g0", "-std=gnu11", "-DRECOMP_TLS=_Thread_local",
-              "-I" + str(CPU64)]
+              "-I" + str(CPU64),
+              # The host runs one guest thread at a time: a failed LOCK CMPXCHG hands the guest lock over.
+              "-DRECOMP_CONTENDED=void_sched64_contended"]
     tasks = []   # (source, flags)
     modules = module_ids(generated)
     unknown = set(module_opt) - {ident for ident, _ in modules}
@@ -103,12 +105,14 @@ def main():
     host_inputs = b"".join(p.read_bytes() for p in sorted((HOST / "host").glob("host64*.[ch]")) +
                            sorted((HOST / "host").glob("guest_*.h")) + sorted((ROOT / "android/game").glob("*.h")) +
                            [generated / "modules64.inc", NATIVE / "build/dxvk/guest_slots64.inc"])
+    # Every source includes the lifter's CPU header, whose inline helpers end up in each object.
+    cpu_inputs = b"".join(p.read_bytes() for p in sorted(CPU64.glob("*.h")))
 
     def compile_one(task):
         source, flags = task
         obj = obj_root / (sha(str(source).encode())[:8] + "_" + source.stem + ".o")
         stamp = obj.with_suffix(".key")
-        key = sha(compiler.encode() + source.read_bytes() + repr(flags).encode() +
+        key = sha(compiler.encode() + source.read_bytes() + repr(flags).encode() + cpu_inputs +
                   (host_inputs if source.parent == HOST / "host" else b""))
         if stamp.is_file() and obj.is_file() and stamp.read_text() == key:
             return obj, True
