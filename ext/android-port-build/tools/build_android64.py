@@ -144,7 +144,7 @@ def main():
     response.write_text("\n".join('"' + p.as_posix() + '"' for p in sorted(objects)))
     libcxx = ndk / "toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
     subprocess.run([str(clang), TARGET, "-shared", "-Wl,-z,defs", "-Wl,-z,max-page-size=16384", "@" + str(response),
-                    "-o", str(out), "-lm", "-ldl", "-llog", "-landroid",
+                    "-o", str(out), "-lm", "-ldl", "-llog", "-landroid", "-laaudio",
                     str(NATIVE / "build/dxvk/libport_dxvk.a"), str(NATIVE / "build/vkd3d/libvkd3d_shader.a"),
                     "-Wl,--exclude-libs,libvkd3d_shader.a", str(libcxx)], cwd=ROOT, check=True)
     print(f"built {out} ({out.stat().st_size} bytes) from {len(tasks)} sources, {cached} cached")
