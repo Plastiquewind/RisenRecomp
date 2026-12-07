@@ -38,6 +38,7 @@ struct fx_param {
     uint64_t handle;                            /* guest name string */
     uint64_t texture;                           /* a texture parameter: what SetTexture stored */
     int touched;                                /* the game set or read a value: until then the device keeps the game's own constants */
+    int has_default;                            /* the source gives it a value (`= 1000.0f;`): uploaded like a set one */
     char sampler_texture[64];                   /* a sampler: the texture parameter it reads */
     int nann; fx_ann ann[FX_MAX_ANN];
     uint64_t *elem_handles;                     /* handles of the array elements, made on first use */
@@ -256,6 +257,46 @@ static fx_param *fx_add_param(fx_model *m, const char *name) {
     p->handle = fx_name_handle(name);
     return p;
 }
+/* A parameter's default from its initializer (`= 1000.0f`, `= { 1.0f, 1.0f, 0.01f }`, `= float3(1, 1, 1)`, `= true`):
+ * the numbers in order. D3DX uploads these at BeginPass. Without them a game that reads a default to scale it, or
+ * never sets the parameter, gets 0: a radius of 0 and a scale of 1/0 made the ambient occlusion pass NaN, and the
+ * whole lit scene came out black. */
+static void fx_default(fx_param *p, const char *text, size_t n) {
+    if (!p->val || p->cls == FXC_OBJECT || p->cls == FXC_STRUCT) return;
+    uint32_t cap = p->bytes / 4, k = 0;
+    int neg = 0;
+    for (size_t i = 0; i < n && k < cap;) {
+        char ch = text[i];
+        if (ch == '-') { neg = 1; i++; continue; }
+        if (isdigit((unsigned char)ch) || (ch == '.' && i + 1 < n && isdigit((unsigned char)text[i + 1]))) {
+            char num[64]; size_t j = 0;
+            while (i < n && j + 1 < sizeof num && (isalnum((unsigned char)text[i]) || text[i] == '.' ||
+                   ((text[i] == '-' || text[i] == '+') && j && (num[j - 1] == 'e' || num[j - 1] == 'E')))) num[j++] = text[i++];
+            num[j] = 0;
+            double v = strtod(num, NULL);
+            if (neg) v = -v;
+            if (p->type == FXT_FLOAT) p->val[k++] = (float)v;
+            else { int32_t iv = (int32_t)v; memcpy(&p->val[k++], &iv, 4); }
+            neg = 0;
+            continue;
+        }
+        if (isalpha((unsigned char)ch) || ch == '_') {
+            size_t j = i;
+            while (j < n && (isalnum((unsigned char)text[j]) || text[j] == '_')) j++;
+            int is_true = j - i == 4 && !strncmp(text + i, "true", 4), is_false = j - i == 5 && !strncmp(text + i, "false", 5);
+            if (is_true || is_false) {
+                if (p->type == FXT_FLOAT) p->val[k++] = is_true ? 1.0f : 0.0f;
+                else { int32_t iv = is_true; memcpy(&p->val[k++], &iv, 4); }
+            }
+            i = j;                                              /* a constructor's type name (float3) or a symbol */
+            neg = 0;
+            continue;
+        }
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '(' && ch != '{') neg = 0;
+        i++;
+    }
+    if (k) p->has_default = 1;
+}
 static void fx_size_param(fx_param *p) {
     uint32_t per = p->cls == FXC_OBJECT ? 0 : (uint32_t)(p->rows * p->cols);
     uint32_t n = per * (uint32_t)(p->elems ? p->elems : 1);
@@ -408,6 +449,7 @@ static fx_model *fx_parse(const char *src, size_t n) {
         fx_ann ann[FX_MAX_ANN]; int nann = 0;
         char sampler_tex[64] = "";
         fx_state sst[16]; int nsst = 0;
+        size_t init_a = 0, init_b = 0;                          /* the initializer's text, for the default value */
         for (;;) {                                              /* array size, semantic, annotations, initializer */
             fx_tok x = fx_next(&l);
             if (!x.n || fx_is(x, ";")) break;
@@ -426,7 +468,8 @@ static fx_model *fx_parse(const char *src, size_t n) {
             }
             if (fx_is(x, "=")) {
                 fx_tok v = fx_peek(&l);
-                if (fx_is(v, "{")) { fx_next(&l); fx_skip_braces(&l); }
+                init_a = l.pos;
+                if (fx_is(v, "{")) { fx_next(&l); fx_skip_braces(&l); init_b = l.pos; }
                 else if (fx_ieq(v, "sampler_state") || fx_ieq(v, "sampler") || fx_ieq(v, "samplerstate")) {
                     size_t k0 = (size_t)(x.s - l.text);
                     fx_next(&l);
@@ -460,6 +503,7 @@ static fx_model *fx_parse(const char *src, size_t n) {
                         if (e.n == 1 && (e.s[0] == ')' || e.s[0] == '}')) d--;
                         if (e.n == 1 && e.s[0] == ';' && d <= 0) { l.pos--; break; }
                     }
+                    init_b = l.pos;
                 }
             }
         }
@@ -475,6 +519,7 @@ static fx_model *fx_parse(const char *src, size_t n) {
         snprintf(p->sampler_texture, sizeof p->sampler_texture, "%s", sampler_tex);
         p->nsstates = nsst; memcpy(p->sstates, sst, sizeof(fx_state) * (size_t)nsst);
         fx_size_param(p);
+        if (init_b > init_a) fx_default(p, l.text + init_a, init_b - init_a);
     }
     m->clean = (char *)malloc(n + 1);
     memcpy(m->clean, src, n); m->clean[n] = 0;
@@ -1000,6 +1045,38 @@ static uint64_t fx_source_hash(const fx_model *m) {
 static fx_shader **g_fx_shaders;
 static int g_fx_nshaders;
 
+/* HOST64_DUMP_FX=<folder>: each shader an effect pass compiles, as the HLSL handed to the compiler with the macros
+ * and the constant table the compiler made, and the effect's includes beside it once. For reading the game's effects
+ * offline; the folder must exist. */
+static void fx_dump_shader(const fx_model *m, const char *profile, const char *entry, const char *args, const char *src,
+                           const fx_shader *sh, const char *msg) {
+    const char *dir = getenv("HOST64_DUMP_FX");
+    if (!dir || !*dir) return;
+    unsigned long long h = (unsigned long long)fx_source_hash(m);
+    static int n;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%016llx_%03d_%s_%.40s.hlsl", dir, h, n++, profile, entry);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "// entry %s(%s) profile %s\n", entry, args, profile);
+    for (int i = 0; i < m->nmacros; i++) fprintf(f, "// macro %s=%s\n", m->macro_names[i], m->macro_values[i]);
+    for (int i = 0; i < m->nincludes; i++) fprintf(f, "// include %s (%zu bytes)\n", m->includes[i].name, m->includes[i].size);
+    if (sh) for (int i = 0; i < sh->nconst; i++)
+        fprintf(f, "// const %s set %d reg %d count %d\n", sh->consts[i].name, sh->consts[i].regset, sh->consts[i].index, sh->consts[i].count);
+    if (msg) fprintf(f, "// compiler: %s\n", msg);
+    fputs(src, f);
+    fclose(f);
+    for (int i = 0; i < m->nincludes; i++) {
+        char safe[128]; size_t k = 0;
+        for (const char *s = m->includes[i].name; *s && k + 1 < sizeof safe; s++) safe[k++] = (*s == '/' || *s == '\\' || *s == ':') ? '_' : *s;
+        safe[k] = 0;
+        snprintf(path, sizeof path, "%s/%016llx_inc_%s", dir, h, safe);
+        FILE *g = fopen(path, "r");
+        if (g) { fclose(g); continue; }
+        if ((g = fopen(path, "wb"))) { fwrite(m->includes[i].data, 1, m->includes[i].size, g); fclose(g); }
+    }
+}
+
 static fx_shader *fx_compiled(fx_model *m, const char *entry, const char *args, const char *profile) {
     char key[320];
     snprintf(key, sizeof key, "%016llx|%s|%s|%.200s", (unsigned long long)fx_source_hash(m), profile, entry, args);
@@ -1019,10 +1096,10 @@ static fx_shader *fx_compiled(fx_model *m, const char *entry, const char *args, 
     int ok = void_hlsl_compile(src, strlen(src), "__fxentry", profile, 0, mn, mv, (unsigned)m->nmacros, in, id, is,
                                (unsigned)m->nincludes, &code, &csize, &msg);
     if (!ok) fprintf(stderr, "[fx] %s %s(%s) failed to compile:\n%s\n", profile, entry, args, msg ? msg : "(no message)");
+    if (ok) { sh->code = (uint8_t *)code; sh->size = csize; fx_parse_ctab(sh); }
+    fx_dump_shader(m, profile, entry, args, src, ok ? sh : NULL, ok ? NULL : msg);
     free(msg); free(in); free(id); free(is); free(src);
     if (!ok) return NULL;
-    sh->code = (uint8_t *)code; sh->size = csize;
-    fx_parse_ctab(sh);
     if (getenv("HOST64_TRACE_FX")) {
         fprintf(stderr, "[fx] compiled %s %s(%s): %zu bytes, %d constants\n", profile, entry, args, csize, sh->nconst);
         for (int i = 0; i < sh->nconst; i++) fprintf(stderr, "[fx]     %s set %d reg %d count %d\n", sh->consts[i].name, sh->consts[i].regset, sh->consts[i].index, sh->consts[i].count);
@@ -1200,13 +1277,56 @@ static void fx_apply_sampler(CPU *c, fx_effect *e, const fx_param *sp, uint32_t 
     }
 }
 
+/* HOST64_FX_SHOW=<file>: shader entries (one per line) whose constants are logged, register by register with the
+ * values uploaded or the reason they were not, for the next three uploads after the file changes. Read once a second
+ * while the game runs. */
+static int fx_show(const fx_shader *sh) {
+    static char list[2048];
+    static uint64_t checked;
+    static unsigned long seen_sum;
+    static int left[64];
+    const char *path = getenv("HOST64_FX_SHOW");
+    if (!path || !*path) return 0;
+    uint64_t now = void_host64_now_ns();
+    if (now - checked > 1000000000ull) {
+        checked = now;
+        char buf[2048] = "";
+        FILE *f = fopen(path, "r");
+        size_t n = f ? fread(buf + 1, 1, sizeof buf - 3, f) : 0;
+        if (f) fclose(f);
+        buf[0] = '\n'; buf[n + 1] = '\n'; buf[n + 2] = 0;
+        for (char *s = buf; *s; s++) if (*s == '\r') *s = '\n';
+        unsigned long sum = 5381;
+        for (const char *s = buf; *s; s++) sum = sum * 33 + (unsigned char)*s;
+        if (sum != seen_sum) { seen_sum = sum; memcpy(list, buf, sizeof list); for (int i = 0; i < 64; i++) left[i] = 3; }
+    }
+    const char *e1 = strchr(sh->key, '|');                     /* key: hash|profile|entry|args */
+    const char *e2 = e1 ? strchr(e1 + 1, '|') : NULL;
+    const char *e3 = e2 ? strchr(e2 + 1, '|') : NULL;
+    if (!e3 || e3 - e2 - 1 > 70) return 0;
+    char needle[80];
+    snprintf(needle, sizeof needle, "\n%.*s\n", (int)(e3 - e2 - 1), e2 + 1);
+    const char *hit = strstr(list, needle);
+    if (!hit) return 0;
+    int slot = (int)((hit - list) % 64);
+    return left[slot]-- > 0;
+}
+
 static void fx_upload_constants(CPU *c, fx_effect *e, fx_shader *sh, int vs, int with_samplers) {
     uint64_t scratch = fx_scratch();
     float *buf = (float *)void_guest64_mapped(scratch, 8192);
     if (!buf) return;
+    int show = fx_show(sh);
+    if (show) fprintf(stderr, "[fx] show %s (effect %p)\n", sh->key + 17, (void *)e);
     for (int i = 0; i < sh->nconst; i++) {
         fx_param *p = fx_find_param(e->m, sh->consts[i].name);
-        if (!p || (!p->touched && sh->consts[i].regset != 3)) continue;   /* never set by the game: leave the device's constants alone */
+        if (show) {
+            const float *v = p && p->val ? p->val : NULL;
+            fprintf(stderr, "[fx] show   %s set %d reg %d count %d: %s%s %g %g %g %g\n", sh->consts[i].name, sh->consts[i].regset,
+                    sh->consts[i].index, sh->consts[i].count, !p ? "no parameter" : p->touched ? "uploaded" : p->has_default ? "uploaded (default)" : "not uploaded (never set)",
+                    v ? "" : " (no value)", v ? v[0] : 0.0, v && p->bytes > 4 ? v[1] : 0.0, v && p->bytes > 8 ? v[2] : 0.0, v && p->bytes > 12 ? v[3] : 0.0);
+        }
+        if (!p || (!p->touched && !p->has_default && sh->consts[i].regset != 3)) continue;   /* never set, no default: leave the device's constants alone */
         int idx = sh->consts[i].index, cnt = sh->consts[i].count;
         if (sh->consts[i].regset == 3) {                        /* sampler: the stage is the register */
             if (with_samplers) fx_apply_sampler(c, e, p, vs ? 257u + (uint32_t)idx : (uint32_t)idx);
@@ -1234,10 +1354,46 @@ static void fx_upload_constants(CPU *c, fx_effect *e, fx_shader *sh, int vs, int
     }
 }
 
+/* HOST64_FX_WHITE=<file>: a list of pixel shader entries (one per line), each replaced by a shader that writes white,
+ * read again once a second while the game runs. Whitening a pass that makes a mask (shadows, ambient occlusion) shows
+ * whether that pass darkens the picture, without restarting the game. */
+static int fx_white(const char *entry) {
+    static char list[2048];
+    static uint64_t checked;
+    const char *path = getenv("HOST64_FX_WHITE");
+    if (!path || !*path) return 0;
+    uint64_t now = void_host64_now_ns();
+    if (now - checked > 1000000000ull) {
+        checked = now;
+        list[0] = 0;
+        FILE *f = fopen(path, "r");
+        if (f) { size_t n = fread(list + 1, 1, sizeof list - 3, f); list[0] = '\n'; list[n + 1] = '\n'; list[n + 2] = 0; fclose(f); }
+        for (char *s = list; *s; s++) if (*s == '\r') *s = '\n';
+    }
+    char needle[80];
+    snprintf(needle, sizeof needle, "\n%s\n", entry);
+    return list[0] && strstr(list, needle) != NULL;
+}
+static fx_shader *fx_white_shader(const char *profile) {
+    static fx_shader *made[4];
+    int k = !strcmp(profile, "ps_3_0") ? 0 : !strcmp(profile, "ps_2_0") ? 1 : !strcmp(profile, "ps_2_b") ? 2 : 3;
+    if (made[k]) return made[k]->code ? made[k] : NULL;
+    made[k] = (fx_shader *)calloc(1, sizeof *made[k]);
+    snprintf(made[k]->key, sizeof made[k]->key, "white|%s", profile);
+    static const char src[] = "float4 __fxentry() : COLOR { return float4(1.0f, 1.0f, 1.0f, 1.0f); }\n";
+    void *code = NULL; size_t csize = 0; char *msg = NULL;
+    if (void_hlsl_compile(src, sizeof src - 1, "__fxentry", profile, 0, NULL, NULL, 0, NULL, NULL, NULL, 0, &code, &csize, &msg)) {
+        made[k]->code = (uint8_t *)code; made[k]->size = csize;
+    } else fprintf(stderr, "[fx] the white %s shader failed to compile: %s\n", profile, msg ? msg : "?");
+    free(msg);
+    return made[k]->code ? made[k] : NULL;
+}
+
 /* Everything a pass sets: shaders, render states, then constants and samplers. */
 static uint32_t fx_apply_pass(CPU *c, fx_effect *e, fx_pass *ps) {
     fx_shader *vs = ps->vs_entry[0] ? fx_compiled(e->m, ps->vs_entry, ps->vs_args, ps->vs_profile) : NULL;
-    fx_shader *pxs = ps->ps_entry[0] ? fx_compiled(e->m, ps->ps_entry, ps->ps_args, ps->ps_profile) : NULL;
+    fx_shader *pxs = ps->ps_entry[0] ? (fx_white(ps->ps_entry) ? fx_white_shader(ps->ps_profile)
+                                                               : fx_compiled(e->m, ps->ps_entry, ps->ps_args, ps->ps_profile)) : NULL;
     uint64_t gv = vs ? fx_device_shader(c, e, vs, 1) : 0, gp = pxs ? fx_device_shader(c, e, pxs, 0) : 0;
     e->vs = vs; e->ps = pxs;
     fx_apply_render_states(c, e, ps);
