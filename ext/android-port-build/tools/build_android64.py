@@ -9,7 +9,10 @@ bridge (libport_dxvk.a) and the shader compiler (vkd3d). Needs the native librar
 The lifted sources are the bulk of the work (every file compiles apart, objects are cached by their inputs): -O1 by
 default, since -O2 of a few gigabytes of C is hours; --opt 2 when the build time is worth it.
 
-    python ext/android-port-build/tools/build_android64.py [--opt N] [--jobs N] [--output PATH]
+    python ext/android-port-build/tools/build_android64.py [--opt N] [--opt-module ID=N ...] [--jobs N] [--output PATH]
+
+--opt-module raises (or lowers) the level of one lifted module, by its MODULE64 id: a small module whose loops carry
+the time (a video codec's colour conversion, say) gains from -O2's vectoriser at little build cost.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -47,8 +50,16 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "build/android" / port.LIBRARY_FILE)
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--opt", type=int, default=1, choices=(0, 1, 2), help="optimisation level of the lifted code")
+    parser.add_argument("--opt-module", action="append", default=[], metavar="ID=N",
+                        help="optimisation level of one lifted module (MODULE64 id), repeatable")
     args = parser.parse_args()
 
+    module_opt = {}
+    for item in args.opt_module:
+        ident, _, level = item.partition("=")
+        if level not in ("0", "1", "2", "3"):
+            parser.error(f"--opt-module {item}: expected ID=0..3")
+        module_opt[ident] = level
     ndk = port.android_ndk()
     bin_dir = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
     clang = bin_dir / "clang.exe"
@@ -68,8 +79,14 @@ def main():
               "-fPIC", "-ffp-contract=off", "-fno-math-errno", "-g0", "-std=gnu11", "-DRECOMP_TLS=_Thread_local",
               "-I" + str(CPU64)]
     tasks = []   # (source, flags)
-    for ident, folder in module_ids(generated):
+    modules = module_ids(generated)
+    unknown = set(module_opt) - {ident for ident, _ in modules}
+    if unknown:
+        parser.error(f"--opt-module: no such module {', '.join(sorted(unknown))}")
+    for ident, folder in modules:
         flags = common + ["-w", "-I" + str(folder)]
+        if ident in module_opt:
+            flags = [f"-O{module_opt[ident]}" if f.startswith("-O") else f for f in flags]
         renames = [f"-Drecomp_dispatch_table={ident}_dispatch_table", f"-Drecomp_dispatch_count={ident}_dispatch_count",
                    f"-Drecomp_imports={ident}_imports"]
         for source in sorted(folder.glob("recomp_funcs_*.c")):
