@@ -129,6 +129,16 @@
       "exe": false,
       "path": "bin\\binkw64.dll",
       "rebased_sha256": "4f082bd314f559aab798e923a583deb5ec5ba8501c6097017787dedfbe1cabc0"
+    },
+    {
+      "name": "fmod",
+      "file": "fmod.dll",
+      "sha256": "7377a537ba326abc226e5f7bf5420d9e801dcdf455cc4e29c93771b92b239d36",
+      "base": "0x210000000",
+      "hle_base": "0xe5f00000",
+      "exe": false,
+      "path": "bin\\fmod.dll",
+      "rebased_sha256": "5e5a79bda6f42be8556f2ef0262030d3de023a9c747a25d6026dd39037d3faea"
     }
   ]
 }

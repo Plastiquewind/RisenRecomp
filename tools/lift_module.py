@@ -41,6 +41,7 @@ MODULES = [
     ("music", "Music.dll", 0x1E0000000, False),
     ("script-game", "Script_Game.dll", 0x1F0000000, False),     # bin\scripts\, loaded by the game with LoadLibrary
     ("binkw64", "binkw64.dll", 0x200000000, False),             # the Bink movie decoder the engine imports
+    ("fmod", "fmod.dll", 0x210000000, False),                   # FMOD; the host gives it WASAPI over AAudio
 ]
 SUBDIRS = {"script-game": "scripts"}
 
