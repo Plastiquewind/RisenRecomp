@@ -1535,7 +1535,457 @@ static void fx_CreateEffectCompiler(CPU *c) {
     c->rax = *pv ? DX_OK : DX_E_OUTOFMEMORY;
 }
 
+/* ------------------------------------------------------------------------------------------------- shaders
+ * D3DXPreprocessShader, D3DXCompileShader (vkd3d-shader, hlsl_vkd3d.c) and D3DXGetShaderConstantTable. */
+typedef struct { int n; char **names, **values; int ninc; fx_include *inc; } sh_input;
+
+static void sh_input_free(sh_input *in) {
+    for (int i = 0; i < in->n; i++) { free(in->names[i]); free(in->values[i]); }
+    for (int i = 0; i < in->ninc; i++) { free(in->inc[i].name); free(in->inc[i].data); }
+    free(in->names); free(in->values); free(in->inc);
+}
+
+/* The D3DXMACRO list (name, definition pointers; a NULL name ends it). */
+static void sh_read_defines(sh_input *in, uint64_t defs) {
+    for (int i = 0; defs && i < 256; i++) {
+        const uint64_t *d = (const uint64_t *)void_guest64_mapped(defs + 16ull * (uint64_t)i, 16);
+        if (!d || !d[0]) break;
+        const char *n = (const char *)void_guest64_mapped(d[0], 1), *v = d[1] ? (const char *)void_guest64_mapped(d[1], 1) : "";
+        if (!n) break;
+        in->names = (char **)realloc(in->names, sizeof(char *) * (size_t)(in->n + 1));
+        in->values = (char **)realloc(in->values, sizeof(char *) * (size_t)(in->n + 1));
+        in->names[in->n] = strdup(n); in->values[in->n] = strdup(v ? v : "");
+        in->n++;
+    }
+}
+
+/* #include lines, fetched through the game's ID3DXInclude (Open is slot 0, Close slot 1), recursively. */
+static void sh_read_includes(CPU *c, sh_input *in, uint64_t inc, uint64_t scratch, const char *text, size_t n, int depth) {
+    if (!inc || depth > 8) return;
+    for (size_t i = 0; i + 8 < n; i++) {
+        if (strncmp(text + i, "#include", 8)) continue;
+        size_t j = i + 8;
+        while (j < n && (text[j] == ' ' || text[j] == '\t')) j++;
+        if (j >= n || (text[j] != '"' && text[j] != '<')) continue;
+        char close = text[j] == '"' ? '"' : '>';
+        size_t k = ++j;
+        while (k < n && text[k] != close && text[k] != '\n') k++;
+        char name[260];
+        size_t len = k - j < 259 ? k - j : 259;
+        memcpy(name, text + j, len); name[len] = 0;
+        int have = 0;
+        for (int q = 0; q < in->ninc; q++) if (!strcmp(in->inc[q].name, name)) have = 1;
+        if (have) continue;
+        char *g = (char *)void_guest64_mapped(scratch, 260);
+        uint64_t *pdata = (uint64_t *)void_guest64_mapped(scratch + 264, 16);
+        if (!g || !pdata) return;
+        memcpy(g, name, len + 1);
+        pdata[0] = 0; pdata[1] = 0;
+        uint64_t a[5] = { close == '"' ? 0u : 1u, scratch, 0, scratch + 264, scratch + 272 };
+        uint32_t hr = (uint32_t)tx_com(c, inc, 0, a, 5);
+        uint32_t bytes = (uint32_t)pdata[1];
+        const char *d = hr == 0 && pdata[0] ? (const char *)void_guest64_mapped(pdata[0], bytes ? bytes : 1) : NULL;
+        if (!d) { fprintf(stderr, "[d3dx] include %s was not found (0x%08x)\n", name, hr); continue; }
+        in->inc = (fx_include *)realloc(in->inc, sizeof(fx_include) * (size_t)(in->ninc + 1));
+        fx_include *e = &in->inc[in->ninc++];
+        e->name = strdup(name); e->data = (char *)malloc((size_t)bytes + 1); memcpy(e->data, d, bytes); e->data[bytes] = 0; e->size = bytes;
+        uint64_t cl[1] = { pdata[0] };
+        tx_com(c, inc, 1, cl, 1);
+        sh_read_includes(c, in, inc, scratch, in->inc[in->ninc - 1].data, bytes, depth + 1);
+    }
+}
+
+static int sh_gather(CPU *c, sh_input *in, uint64_t src, size_t len, uint64_t defs, uint64_t inc, const char **text) {
+    memset(in, 0, sizeof *in);
+    *text = (const char *)void_guest64_mapped(src, len ? len : 1);
+    if (!*text) return 0;
+    sh_read_defines(in, defs);
+    uint64_t scratch = void_heap64_alloc(320, 1);
+    if (scratch) { sh_read_includes(c, in, inc, scratch, *text, len, 0); void_heap64_free(scratch); }
+    return 1;
+}
+
+/* The include table as hlsl_vkd3d.c takes it; free with sh_tables_free. */
+typedef struct { const char **names; const unsigned char **data; uint32_t *sizes; } sh_tables;
+static sh_tables sh_tables_of(const sh_input *in) {
+    sh_tables t;
+    t.names = (const char **)calloc((size_t)in->ninc + 1, sizeof(char *));
+    t.data = (const unsigned char **)calloc((size_t)in->ninc + 1, sizeof(char *));
+    t.sizes = (uint32_t *)calloc((size_t)in->ninc + 1, 4);
+    for (int i = 0; i < in->ninc && t.names && t.data && t.sizes; i++) {
+        t.names[i] = in->inc[i].name; t.data[i] = (const unsigned char *)in->inc[i].data; t.sizes[i] = (uint32_t)in->inc[i].size;
+    }
+    return t;
+}
+static void sh_tables_free(sh_tables *t) { free(t->names); free(t->data); free(t->sizes); }
+
+static uint64_t sh_buffer(const void *data, size_t size) {
+    uint64_t buf = make_buffer((uint32_t)size);
+    const uint64_t *o = buf ? (const uint64_t *)void_guest64_mapped(buf, 24) : NULL;
+    dx_buffer *b = o ? (dx_buffer *)(uintptr_t)o[2] : NULL;
+    uint8_t *d = b ? (uint8_t *)void_guest64_mapped(b->data, size ? size : 1) : NULL;
+    if (!d) return 0;
+    memcpy(d, data, size);
+    return buf;
+}
+static void sh_errors(uint64_t out, const char *msg) {
+    uint64_t *p = out ? (uint64_t *)void_guest64_mapped(out, 8) : NULL;
+    if (p) *p = msg ? sh_buffer(msg, strlen(msg) + 1) : 0;
+}
+
+/* (src, len, defines, include, ppText, ppErrors) */
+static void sh_PreprocessShader(CPU *c) {
+    sh_input in; const char *text;
+    uint64_t *pout = (uint64_t *)void_guest64_mapped(dx_stack(c, 4), 8);
+    if (!pout || !sh_gather(c, &in, A0(c), (size_t)(uint32_t)A1(c), A2(c), A3(c), &text)) { c->rax = DX_E_INVALIDARG; return; }
+    sh_tables tb = sh_tables_of(&in);
+    char *out = NULL, *msg = NULL; size_t out_size = 0;
+    int ok = void_hlsl_preprocess(text, (size_t)(uint32_t)A1(c), (const char *const *)in.names, (const char *const *)in.values, (unsigned)in.n,
+                                  tb.names, tb.data, tb.sizes, (unsigned)in.ninc, &out, &out_size, &msg);
+    *pout = ok ? sh_buffer(out, out_size) : 0;
+    sh_errors(dx_stack(c, 5), ok ? NULL : msg);
+    if (!ok) fprintf(stderr, "[d3dx] D3DXPreprocessShader failed:\n%s\n", msg ? msg : "(no message)");
+    c->rax = ok && *pout ? DX_OK : 0x80004005u;                                   /* E_FAIL */
+    free(out); free(msg);
+    sh_tables_free(&tb);
+    sh_input_free(&in);
+}
+
+/* ---- ID3DXConstantTable over a guest copy of the shader's CTAB ---- */
+/* Every constant the table hands out a handle for: a top-level constant, an element of an array or a member of a
+   struct. Elements and members need handles of their own: the engine walks an array by asking for its elements and
+   recurses until an element describes a single value, so returning the array itself for element 0 recurses forever. */
+typedef struct { uint32_t name, type, set, reg, regs, def, elements, first, children; } sh_node;
+typedef struct { uint64_t blob, handles; uint32_t size, count, version, nodes; sh_node node[]; } sh_ctable;
+#define SH_CTHD 0x44485443u                                                       /* 'CTHD' */
+#define SH_MAX_NODES 16384u
+
+static const uint8_t *sh_ct_bytes(const sh_ctable *t) { return (const uint8_t *)void_guest64_mapped(t->blob, t->size); }
+static uint32_t sh_u32(const uint8_t *b, uint32_t off) { uint32_t v; memcpy(&v, b + off, 4); return v; }
+static uint16_t sh_u16(const uint8_t *b, uint32_t off) { uint16_t v; memcpy(&v, b + off, 2); return v; }
+static int sh_type_ok(uint32_t size, uint32_t type) { return type && type + 16u <= size; }
+static uint64_t sh_handle(const sh_ctable *t, uint32_t k) { return t->handles + 8ull * k; }
+/* The registers one value of CTAB type `type` takes: a matrix column or row each, structs their members in order. */
+static uint32_t sh_type_regs(const uint8_t *b, uint32_t size, uint32_t type, int depth) {
+    if (!sh_type_ok(size, type) || depth > 8) return 0;
+    uint32_t cls = sh_u16(b, type), rows = sh_u16(b, type + 4), cols = sh_u16(b, type + 6);
+    uint32_t elements = sh_u16(b, type + 8) ? sh_u16(b, type + 8) : 1, members = sh_u16(b, type + 10), info = sh_u32(b, type + 12);
+    uint32_t one = 0;
+    if (cls == 5) {                                                               /* D3DXPC_STRUCT */
+        for (uint32_t m = 0; m < members && info + 8ull * (m + 1) <= size; m++) one += sh_type_regs(b, size, sh_u32(b, info + 8 * m + 4), depth + 1);
+    } else one = cls == 3 ? cols : rows;                                          /* MATRIX_COLUMNS: one register per column */
+    return one * elements;
+}
+/* The handle tree of a CTAB blob: the top-level constants first, in table order, then the children of each node. */
+static sh_node *sh_ct_nodes(const uint8_t *b, uint32_t size, uint32_t count, uint32_t *out) {
+    uint32_t cap = count + 16, n = 0, base = sh_u32(b, 16);
+    sh_node *v = (sh_node *)malloc(cap * sizeof *v);
+    if (!v) return NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t info = base + 20 * i, type = sh_u32(b, info + 12);
+        sh_node x = { sh_u32(b, info), type, sh_u16(b, info + 4), sh_u16(b, info + 6), sh_u16(b, info + 8), sh_u32(b, info + 16), 1, 0, 0 };
+        if (sh_type_ok(size, type) && sh_u16(b, type + 8) > 1) x.elements = sh_u16(b, type + 8);
+        v[n++] = x;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        sh_node p = v[k];
+        if (!sh_type_ok(size, p.type)) continue;
+        uint32_t members = sh_u16(b, p.type + 10), minfo = sh_u32(b, p.type + 12);
+        uint32_t kids = p.elements > 1 ? p.elements : sh_u16(b, p.type) == 5 ? members : 0;
+        if (!kids || n + kids > SH_MAX_NODES) continue;
+        if (n + kids > cap) {
+            cap = (n + kids) * 2;
+            sh_node *w = (sh_node *)realloc(v, cap * sizeof *v);
+            if (!w) break;
+            v = w;
+        }
+        v[k].first = n; v[k].children = kids;
+        uint32_t reg = p.reg, left = p.regs;
+        for (uint32_t e = 0; e < kids; e++) {
+            sh_node x = p;
+            x.first = x.children = 0; x.elements = 1;
+            if (p.elements > 1) {                                                 /* element e of an array */
+                uint32_t per = p.regs / p.elements;
+                x.reg = p.reg + e * per; x.regs = per;
+            } else {                                                              /* member e of a struct */
+                if (minfo + 8ull * (e + 1) <= size) { x.name = sh_u32(b, minfo + 8 * e); x.type = sh_u32(b, minfo + 8 * e + 4); }
+                else x.type = 0;
+                uint32_t want = sh_type_regs(b, size, x.type, 0);
+                x.reg = reg; x.regs = want < left ? want : left;
+                reg += x.regs; left -= x.regs;
+                if (sh_type_ok(size, x.type) && sh_u16(b, x.type + 8) > 1) x.elements = sh_u16(b, x.type + 8);
+            }
+            x.def = p.def ? p.def + 16 * (x.reg - p.reg) : 0;
+            v[n++] = x;
+        }
+    }
+    *out = n;
+    return v;
+}
+static const char *sh_ct_name(const sh_ctable *t, const uint8_t *b, const sh_node *x) { return x->name < t->size ? (const char *)b + x->name : ""; }
+/* The node a handle names: one of ours, or a constant's name ('$' prefix allowed) among the top-level constants. */
+static int sh_ct_index(const sh_ctable *t, uint64_t h) {
+    if (!h) return -1;
+    if (h >= t->handles && h < t->handles + 8ull * t->nodes) return (int)((h - t->handles) / 8);
+    const char *name = (const char *)void_guest64_mapped(h, 1);
+    const uint8_t *b = sh_ct_bytes(t);
+    if (!name || !b) return -1;
+    const char *n0 = name[0] == '$' ? name + 1 : name;
+    for (uint32_t i = 0; i < t->count; i++) {
+        const char *s = sh_ct_name(t, b, &t->node[i]);
+        if (!strcmp(s, name) || !strcmp(s, n0)) return (int)i;
+    }
+    return -1;
+}
+static void ct_buf_ptr(CPU *c) { sh_ctable *t = (sh_ctable *)dx_state(c); c->rax = t ? t->blob : 0; }
+static void ct_buf_size(CPU *c) { sh_ctable *t = (sh_ctable *)dx_state(c); c->rax = t ? t->size : 0; }
+static void ct_get_desc(CPU *c) {                                                 /* D3DXCONSTANTTABLE_DESC: Creator, Version, Constants */
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    uint8_t *d = (uint8_t *)void_guest64_mapped(A1(c), 16);
+    const uint8_t *b = t ? sh_ct_bytes(t) : NULL;
+    if (!d || !b) { c->rax = DX_E_INVALIDARG; return; }
+    uint64_t creator = sh_u32(b, 4) < t->size ? t->blob + sh_u32(b, 4) : 0;
+    memcpy(d, &creator, 8); memcpy(d + 8, &t->version, 4); memcpy(d + 12, &t->count, 4);
+    c->rax = DX_OK;
+}
+static void ct_get_constant_desc(CPU *c) {                                        /* (h, desc, *count): D3DXCONSTANT_DESC, 56 bytes */
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    int i = t ? sh_ct_index(t, A1(c)) : -1;
+    const uint8_t *b = t ? sh_ct_bytes(t) : NULL;
+    uint32_t *count = A3(c) ? (uint32_t *)void_guest64_mapped(A3(c), 4) : NULL;
+    if (i < 0 || !b) { c->rax = 0x8876086Cu; return; }
+    const sh_node *x = &t->node[i];
+    uint8_t *d = A2(c) ? (uint8_t *)void_guest64_mapped(A2(c), 56) : NULL;
+    if (d) {
+        uint32_t ty = x->type;
+        int ok = sh_type_ok(t->size, ty);
+        uint64_t name = x->name < t->size ? t->blob + x->name : 0, def = x->def && x->def < t->size ? t->blob + x->def : 0;
+        uint32_t v[10] = { x->set, x->reg, x->regs,
+                           ok ? sh_u16(b, ty) : 0, ok ? sh_u16(b, ty + 2) : 0, ok ? sh_u16(b, ty + 4) : 0, ok ? sh_u16(b, ty + 6) : 0,
+                           x->elements, ok ? sh_u16(b, ty + 10) : 0, 0 };
+        v[9] = v[5] * v[6] * v[7] * 4;                                            /* Bytes: rows * columns * elements * 4 */
+        memcpy(d, &name, 8); memcpy(d + 8, v, 40); memcpy(d + 48, &def, 8);
+    }
+    if (count) *count = 1;
+    c->rax = DX_OK;
+}
+static void ct_get_sampler_index(CPU *c) {
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    int i = t ? sh_ct_index(t, A1(c)) : -1;
+    c->rax = i >= 0 && t->node[i].set == 3 ? t->node[i].reg : 0xFFFFFFFFu;
+}
+static void ct_get_constant(CPU *c) {                                             /* (parent, index): a top-level constant or a struct member */
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    uint32_t k = (uint32_t)A2(c);
+    if (!t) { c->rax = 0; return; }
+    if (!A1(c)) { c->rax = k < t->count ? sh_handle(t, k) : 0; return; }
+    int p = sh_ct_index(t, A1(c));
+    c->rax = p >= 0 && t->node[p].elements == 1 && k < t->node[p].children ? sh_handle(t, t->node[p].first + k) : 0;
+}
+static void ct_get_constant_by_name(CPU *c) {                                     /* (parent, name) */
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    if (!t) { c->rax = 0; return; }
+    if (!A1(c)) { int i = sh_ct_index(t, A2(c)); c->rax = i >= 0 && (uint32_t)i < t->count ? sh_handle(t, (uint32_t)i) : 0; return; }
+    int p = sh_ct_index(t, A1(c));
+    const char *name = (const char *)void_guest64_mapped(A2(c), 1);
+    const uint8_t *b = sh_ct_bytes(t);
+    c->rax = 0;
+    if (p < 0 || !name || !b || t->node[p].elements != 1) return;
+    for (uint32_t k = 0; k < t->node[p].children; k++)
+        if (!strcmp(sh_ct_name(t, b, &t->node[t->node[p].first + k]), name)) { c->rax = sh_handle(t, t->node[p].first + k); return; }
+}
+static void ct_get_constant_element(CPU *c) {                                     /* (h, index): element 0 of a non-array is itself */
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    int i = t ? sh_ct_index(t, A1(c)) : -1;
+    uint32_t k = (uint32_t)A2(c);
+    if (i < 0) c->rax = 0;
+    else if (t->node[i].elements > 1) c->rax = k < t->node[i].children ? sh_handle(t, t->node[i].first + k) : 0;
+    else c->rax = k == 0 ? sh_handle(t, (uint32_t)i) : 0;
+}
+
+/* Write `regs` registers of register set `set` (0 bool, 1 int, 2 float) from `vals` (4 per register) through the device. */
+static uint32_t sh_ct_write(CPU *c, const sh_ctable *t, uint64_t device, uint32_t set, uint32_t reg, const float *vals, uint32_t regs) {
+    int pixel = (t->version & 0xFFFF0000u) == 0xFFFF0000u;
+    if (set > 2 || !regs) return DX_OK;                                           /* samplers take no values */
+    uint64_t g = void_heap64_alloc(16ull * regs, 1);
+    uint8_t *p = g ? (uint8_t *)void_guest64_mapped(g, 16ull * regs) : NULL;
+    if (!p) return DX_E_OUTOFMEMORY;
+    int slot;
+    if (set == 2) { memcpy(p, vals, 16ull * regs); slot = pixel ? 109 : 94; }   /* Set{Pixel,Vertex}ShaderConstantF */
+    else if (set == 1) { for (uint32_t k = 0; k < 4 * regs; k++) { int32_t v = (int32_t)vals[k]; memcpy(p + 4 * k, &v, 4); } slot = pixel ? 111 : 96; }
+    else { for (uint32_t k = 0; k < regs; k++) { int32_t v = vals[4 * k] != 0.0f; memcpy(p + 4 * k, &v, 4); } slot = pixel ? 113 : 98; }
+    uint64_t a[3] = { reg, g, regs };
+    uint32_t hr = (uint32_t)tx_com(c, device, slot, a, 3);
+    void_heap64_free(g);
+    return hr;
+}
+/* Set constant `i` from `n` floats laid out as D3DX does (row-major elements). */
+static uint32_t sh_ct_set(CPU *c, const sh_ctable *t, uint64_t device, int i, const float *data, uint32_t n) {
+    const uint8_t *b = sh_ct_bytes(t);
+    if (!b || i < 0) return 0x8876086Cu;
+    const sh_node *x = &t->node[i];
+    uint32_t type = x->type;
+    if (!sh_type_ok(t->size, type)) return 0x8876086Cu;
+    uint32_t set = x->set, reg = x->reg, regs = x->regs;
+    uint32_t cls = sh_u16(b, type), rows = sh_u16(b, type + 4), cols = sh_u16(b, type + 6);
+    uint32_t elements = x->elements, per = rows * cols;
+    if (cls == 5) return DX_OK;                                                   /* whole structs are set member by member */
+    if (regs > 256) regs = 256;
+    float *buf = (float *)calloc(4ull * regs + 4, sizeof(float));
+    if (!buf) return DX_E_OUTOFMEMORY;
+    uint32_t regs_per = regs / elements ? regs / elements : 1;
+    for (uint32_t e = 0; e < elements && e * per < n; e++)
+        for (uint32_t r = 0; r < regs_per && e * regs_per + r < regs; r++)
+            for (uint32_t k = 0; k < 4; k++) {
+                uint32_t at = UINT32_MAX;
+                if (cls == 3) { if (r < cols && k < rows) at = k * cols + r; }   /* MATRIX_COLUMNS: register r is column r */
+                else if (cls == 2) { if (r < rows && k < cols) at = r * cols + k; }   /* MATRIX_ROWS */
+                else if (r == 0 && k < cols) at = k;                              /* SCALAR, VECTOR */
+                buf[4 * (e * regs_per + r) + k] = at != UINT32_MAX && e * per + at < n ? data[e * per + at] : 0.0f;
+            }
+    uint32_t hr = sh_ct_write(c, t, device, set, reg, buf, regs);
+    free(buf);
+    return hr;
+}
+static const float *sh_floats(uint64_t va, uint32_t n) { return (const float *)void_guest64_mapped(va, 4ull * (n ? n : 1)); }
+static void ct_set_defaults(CPU *c) {
+    sh_ctable *t = (sh_ctable *)dx_state(c);
+    const uint8_t *b = t ? sh_ct_bytes(t) : NULL;
+    for (uint32_t i = 0; b && i < t->count; i++) {
+        const sh_node *x = &t->node[i];
+        uint32_t def = x->def, regs = x->regs;
+        if (!def || def + 16ull * regs > t->size) continue;
+        float *v = (float *)malloc(16ull * regs + 16);
+        if (!v) continue;
+        memcpy(v, b + def, 16ull * regs);
+        uint32_t set = x->set;
+        if (set == 1 || set == 0) for (uint32_t k = 0; k < 4 * regs; k++) { int32_t iv; memcpy(&iv, &v[k], 4); v[k] = (float)iv; }
+        sh_ct_write(c, t, A1(c), set, x->reg, v, regs);
+        free(v);
+    }
+    c->rax = DX_OK;
+}
+/* The setters are (this, device, handle, value...). */
+#define CT_SETUP sh_ctable *t = (sh_ctable *)dx_state(c); int i = t ? sh_ct_index(t, A2(c)) : -1; \
+    if (i < 0) { c->rax = 0x8876086Cu; return; }
+static void ct_set_value(CPU *c) { CT_SETUP; uint32_t n = (uint32_t)dx_stack(c, 4) / 4; const float *f = sh_floats(A3(c), n); c->rax = f ? sh_ct_set(c, t, A1(c), i, f, n) : DX_E_INVALIDARG; }
+static void ct_set_scalar_int(CPU *c) { CT_SETUP; float f = (float)(int32_t)A3(c); c->rax = sh_ct_set(c, t, A1(c), i, &f, 1); }   /* SetBool, SetInt */
+static void ct_set_float(CPU *c) { CT_SETUP; float f = c->xmm[3].f32[0]; c->rax = sh_ct_set(c, t, A1(c), i, &f, 1); }
+static void ct_set_int_array(CPU *c) {                                            /* SetBoolArray, SetIntArray */
+    CT_SETUP;
+    uint32_t n = (uint32_t)dx_stack(c, 4);
+    const int32_t *v = (const int32_t *)void_guest64_mapped(A3(c), 4ull * (n ? n : 1));
+    float *f = v ? (float *)malloc(4ull * (n ? n : 1)) : NULL;
+    if (!f) { c->rax = DX_E_INVALIDARG; return; }
+    for (uint32_t k = 0; k < n; k++) f[k] = (float)v[k];
+    c->rax = sh_ct_set(c, t, A1(c), i, f, n);
+    free(f);
+}
+static void ct_set_float_array(CPU *c) { CT_SETUP; uint32_t n = (uint32_t)dx_stack(c, 4); const float *f = sh_floats(A3(c), n); c->rax = f ? sh_ct_set(c, t, A1(c), i, f, n) : DX_E_INVALIDARG; }
+static void ct_set_vector(CPU *c) { CT_SETUP; const float *f = sh_floats(A3(c), 4); c->rax = f ? sh_ct_set(c, t, A1(c), i, f, 4) : DX_E_INVALIDARG; }
+static void ct_set_vector_array(CPU *c) { CT_SETUP; uint32_t n = 4 * (uint32_t)dx_stack(c, 4); const float *f = sh_floats(A3(c), n); c->rax = f ? sh_ct_set(c, t, A1(c), i, f, n) : DX_E_INVALIDARG; }
+/* D3DXMATRIX values: each element's rows x columns block is picked out of its 4x4 matrix. mode: 1 transpose, 2 array. */
+static void sh_set_matrices(CPU *c, int mode) {
+    CT_SETUP;
+    const uint8_t *b = sh_ct_bytes(t);
+    uint32_t type = t->node[i].type;
+    if (!b || !sh_type_ok(t->size, type)) { c->rax = 0x8876086Cu; return; }
+    uint32_t rows = sh_u16(b, type + 4), cols = sh_u16(b, type + 6);
+    uint32_t count = mode & 2 ? (uint32_t)dx_stack(c, 4) : 1;
+    const float *m = sh_floats(A3(c), 16 * count);
+    float *block = m ? (float *)calloc(16ull * count + 16, sizeof(float)) : NULL;
+    if (!block) { c->rax = DX_E_INVALIDARG; return; }
+    for (uint32_t e = 0; e < count; e++)
+        for (uint32_t r = 0; r < rows && r < 4; r++) for (uint32_t k = 0; k < cols && k < 4; k++)
+            block[e * rows * cols + r * cols + k] = (mode & 1) ? m[e * 16 + k * 4 + r] : m[e * 16 + r * 4 + k];
+    c->rax = sh_ct_set(c, t, A1(c), i, block, count * rows * cols);
+    free(block);
+}
+static void ct_set_matrix(CPU *c) { sh_set_matrices(c, 0); }
+static void ct_set_matrix_array(CPU *c) { sh_set_matrices(c, 2); }
+static void ct_set_matrix_transpose(CPU *c) { sh_set_matrices(c, 1); }
+static void ct_set_matrix_transpose_array(CPU *c) { sh_set_matrices(c, 3); }
+static void ct_unsupported(CPU *c) { fprintf(stderr, "[d3dx] ID3DXConstantTable pointer-array setters are not supported\n"); c->rax = 0x8876086Cu; }
+
+/* The constant table of the shader bytecode at guest `code`, or 0 when it has no CTAB comment. */
+static uint64_t sh_make_ctable(uint64_t code) {
+    const uint32_t *w = (const uint32_t *)void_guest64_mapped(code, 8);
+    if (!w) return 0;
+    uint32_t version = w[0];
+    for (uint64_t p = code + 4, guard = 0; guard < 100000; guard++) {
+        const uint32_t *tok = (const uint32_t *)void_guest64_mapped(p, 8);
+        if (!tok || (tok[0] & 0xFFFFu) != 0xFFFEu) return 0;                      /* comments come first */
+        uint32_t len = (tok[0] >> 16) & 0x7FFFu;
+        if (len >= 2 && tok[1] == 0x42415443u) {                                  /* 'CTAB' */
+            uint32_t size = 4 * (len - 1);
+            const uint8_t *src = (const uint8_t *)void_guest64_mapped(p + 8, size);
+            if (!src || size < 28) return 0;
+            uint32_t count = sh_u32(src, 12), nodes = 0;
+            if (count > 4096 || sh_u32(src, 16) + 20ull * count > size) count = 0;
+            sh_node *tree = sh_ct_nodes(src, size, count, &nodes);
+            uint64_t blob = tree ? void_heap64_alloc(size, 1) : 0;
+            uint8_t *dst = blob ? (uint8_t *)void_guest64_mapped(blob, size) : NULL;
+            sh_ctable *ct = dst ? (sh_ctable *)calloc(1, sizeof *ct + nodes * sizeof(sh_node)) : NULL;
+            if (!ct) { free(tree); return 0; }
+            memcpy(dst, src, size);
+            memcpy(ct->node, tree, nodes * sizeof(sh_node));
+            free(tree);
+            ct->blob = blob; ct->size = size; ct->version = version; ct->count = count; ct->nodes = nodes;
+            ct->handles = void_heap64_alloc(8ull * (nodes ? nodes : 1), 1);
+            for (uint32_t k = 0; k < nodes; k++) {
+                uint32_t *h = (uint32_t *)void_guest64_mapped(ct->handles + 8ull * k, 8);
+                if (h) { h[0] = SH_CTHD; h[1] = k; }
+            }
+            static const void_shim64_fn m[] = {
+                ct_buf_ptr, ct_buf_size, ct_get_desc, ct_get_constant_desc, ct_get_sampler_index, ct_get_constant,
+                ct_get_constant_by_name, ct_get_constant_element, ct_set_defaults, ct_set_value,
+                ct_set_scalar_int /*SetBool*/, ct_set_int_array /*SetBoolArray*/, ct_set_scalar_int /*SetInt*/,
+                ct_set_int_array /*SetIntArray*/, ct_set_float, ct_set_float_array, ct_set_vector, ct_set_vector_array,
+                ct_set_matrix, ct_set_matrix_array, ct_unsupported /*SetMatrixPointerArray*/, ct_set_matrix_transpose,
+                ct_set_matrix_transpose_array, ct_unsupported /*SetMatrixTransposePointerArray*/ };
+            return dx_object("ID3DXConstantTable", m, (int)(sizeof m / sizeof *m), ct);
+        }
+        p += 4 + 4ull * len;
+    }
+    return 0;
+}
+static void sh_GetShaderConstantTable(CPU *c) {                                   /* (code, ppTable) */
+    uint64_t *p = (uint64_t *)void_guest64_mapped(A1(c), 8);
+    if (!p) { c->rax = DX_E_INVALIDARG; return; }
+    *p = sh_make_ctable(A0(c));
+    c->rax = *p ? DX_OK : 0x8876086Cu;
+}
+
+/* (src, len, defines, include, function, profile, flags, ppShader, ppErrors, ppConstantTable) */
+static void sh_CompileShader(CPU *c) {
+    sh_input in; const char *text;
+    const char *entry = (const char *)void_guest64_mapped(dx_stack(c, 4), 1), *profile = (const char *)void_guest64_mapped(dx_stack(c, 5), 1);
+    uint64_t *pshader = (uint64_t *)void_guest64_mapped(dx_stack(c, 7), 8);
+    if (!entry || !profile || !pshader || !sh_gather(c, &in, A0(c), (size_t)(uint32_t)A1(c), A2(c), A3(c), &text)) { c->rax = DX_E_INVALIDARG; return; }
+    sh_tables tb = sh_tables_of(&in);
+    void *code = NULL; size_t size = 0; char *msg = NULL;
+    int ok = void_hlsl_compile(text, (size_t)(uint32_t)A1(c), entry, profile, (uint32_t)dx_stack(c, 6),
+                               (const char *const *)in.names, (const char *const *)in.values, (unsigned)in.n,
+                               tb.names, tb.data, tb.sizes, (unsigned)in.ninc, &code, &size, &msg);
+    *pshader = ok ? sh_buffer(code, size) : 0;
+    sh_errors(dx_stack(c, 8), ok ? NULL : msg);
+    if (!ok) fprintf(stderr, "[d3dx] D3DXCompileShader %s %s failed:\n%s\n", entry, profile, msg ? msg : "(no message)");
+    uint64_t *ptable = dx_stack(c, 9) ? (uint64_t *)void_guest64_mapped(dx_stack(c, 9), 8) : NULL;
+    if (ptable) {
+        const uint64_t *o = *pshader ? (const uint64_t *)void_guest64_mapped(*pshader, 24) : NULL;
+        dx_buffer *b = o ? (dx_buffer *)(uintptr_t)o[2] : NULL;
+        *ptable = b ? sh_make_ctable(b->data) : 0;
+    }
+    c->rax = ok && *pshader ? DX_OK : 0x80004005u;
+    free(code); free(msg);
+    sh_tables_free(&tb);
+    sh_input_free(&in);
+}
+
 void void_fx64_register(void) {
     void_shim64_register("d3dx9_39.dll", "D3DXCreateEffect", fx_CreateEffect);
     void_shim64_register("d3dx9_39.dll", "D3DXCreateEffectCompiler", fx_CreateEffectCompiler);
+    void_shim64_register("d3dx9_39.dll", "D3DXPreprocessShader", sh_PreprocessShader);
+    void_shim64_register("d3dx9_39.dll", "D3DXCompileShader", sh_CompileShader);
+    void_shim64_register("d3dx9_39.dll", "D3DXGetShaderConstantTable", sh_GetShaderConstantTable);
 }

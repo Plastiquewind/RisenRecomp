@@ -194,7 +194,12 @@ static int path_wide(uint64_t va, char *out, size_t cap) {  /* UTF-16 to UTF-8 (
 enum { OBJ_NONE, OBJ_FILE, OBJ_EVENT, OBJ_MUTEX, OBJ_FIND, OBJ_MAP, OBJ_THREAD, OBJ_SEM };
 typedef struct {
     int type;
-    FILE *f;                    /* file */
+    FILE *f;                    /* file: the stream writes go through */
+    int64_t pos;                /* file: the position, kept here so a seek costs no system call */
+    uint8_t *rbuf;              /* file: read buffer holding bytes [rbuf_off, rbuf_off + rbuf_len) */
+    int64_t rbuf_off;
+    uint32_t rbuf_len;
+    int dirty;                  /* file: the stream holds unflushed writes */
     int manual, signaled;       /* event */
     uint32_t owner_count;       /* mutex: recursion count of its owner */
     uint32_t owner_tid;         /* mutex: the owning thread, 0 when free */
@@ -227,11 +232,81 @@ static obj_t *obj_get(uint64_t h) {
 }
 static int is_stdh(uint64_t h) { return h == 0x10 || h == 0x14 || h == 0x18; }
 
+/* File positions live in obj_t, not in the stream. Games read in small pieces between seeks; through stdio each
+ * seek drops the stream's buffer, so a seek and a small read cost two or three system calls, a large share of the
+ * loading time. Reads go through a buffer of our own filled with pread(), seeks only change `pos`, and a write
+ * positions the stream explicitly and drops the read buffer. */
+#define RBUF_SIZE (128u << 10)
+static void file_sync(obj_t *o) { if (o->dirty) { fflush(o->f); o->dirty = 0; } }
+static int64_t file_size(obj_t *o) {
+    file_sync(o);
+#ifdef _WIN32
+    struct _stati64 st;
+    return _fstati64(_fileno(o->f), &st) ? -1 : (int64_t)st.st_size;
+#else
+    struct stat st;
+    return fstat(fileno(o->f), &st) ? -1 : (int64_t)st.st_size;
+#endif
+}
+static size_t file_pread(obj_t *o, int64_t off, uint8_t *dst, size_t n) {
+    file_sync(o);
+#ifdef _WIN32
+    if (fseek64(o->f, off, SEEK_SET)) return 0;
+    return fread(dst, 1, n, o->f);
+#else
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fileno(o->f), dst + done, n - done, (off_t)(off + (int64_t)done));
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+        done += (size_t)r;
+    }
+    return done;
+#endif
+}
+static size_t file_read(obj_t *o, uint8_t *dst, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        int64_t at = o->pos;
+        if (o->rbuf && at >= o->rbuf_off && at < o->rbuf_off + (int64_t)o->rbuf_len) {
+            size_t k = (size_t)(o->rbuf_off + (int64_t)o->rbuf_len - at);
+            if (k > n - done) k = n - done;
+            memcpy(dst + done, o->rbuf + (at - o->rbuf_off), k);
+            o->pos += (int64_t)k; done += k;
+            continue;
+        }
+        if (n - done >= RBUF_SIZE || (!o->rbuf && !(o->rbuf = (uint8_t *)malloc(RBUF_SIZE)))) {   /* large: straight in */
+            size_t r = file_pread(o, at, dst + done, n - done);
+            o->pos += (int64_t)r; done += r;
+            break;
+        }
+        o->rbuf_off = at;
+        o->rbuf_len = (uint32_t)file_pread(o, at, o->rbuf, RBUF_SIZE);
+        if (!o->rbuf_len) break;                                     /* end of file */
+    }
+    return done;
+}
+static size_t file_write(obj_t *o, const void *src, size_t n) {
+    o->rbuf_len = 0;
+    if (fseek64(o->f, o->pos, SEEK_SET)) return 0;
+    size_t w = fwrite(src, 1, n, o->f);
+    o->pos += (int64_t)w;
+    o->dirty = 1;
+    return w;
+}
+/* SetFilePointer: the new position from a distance and a method (0 begin, 1 current, 2 end), or -1. */
+static int64_t file_seek(obj_t *o, int64_t dist, uint64_t method) {
+    int64_t base = method == 0 ? 0 : method == 1 ? o->pos : file_size(o);
+    if (base < 0 || base + dist < 0) return -1;
+    o->pos = base + dist;
+    return o->pos;
+}
+
 static void f_CloseHandle(CPU *c) {
     if (is_stdh(A0(c))) { c->rax = 1; return; }
     obj_t *o = obj_get(A0(c));
     if (!o) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
     if (o->f) fclose(o->f);
+    free(o->rbuf);
     for (int i = 0; i < o->nnames; i++) free(o->names[i]);
     free(o->names);
     o->type = OBJ_NONE;
@@ -251,7 +326,7 @@ static void f_WriteFile(CPU *c) {
     if (!out && !(o && o->type == OBJ_FILE)) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
     const void *p = n ? void_guest64_mapped(buf, n) : (const void *)"";
     if (!p) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
-    size_t w = fwrite(p, 1, (size_t)n, out ? out : o->f);
+    size_t w = out ? fwrite(p, 1, (size_t)n, out) : file_write(o, p, (size_t)n);
     uint32_t *wp = written ? (uint32_t *)void_guest64_mapped(written, 4) : NULL;
     if (wp) *wp = (uint32_t)w;
     c->rax = w == n;
@@ -263,7 +338,7 @@ static void f_ReadFile(CPU *c) {
     if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
     void *p = n ? void_guest64_mapped(buf, n) : (void *)"";
     if (!p) { f_error(ERR_INVALID_PARAM); c->rax = 0; return; }
-    size_t r = n ? fread(p, 1, (size_t)n, o->f) : 0;
+    size_t r = n ? file_read(o, (uint8_t *)p, (size_t)n) : 0;
     uint32_t *gp = got ? (uint32_t *)void_guest64_mapped(got, 4) : NULL;
     if (gp) *gp = (uint32_t)r;
     c->rax = 1;                                              /* a short read at the end is success with fewer bytes */
@@ -272,15 +347,16 @@ static void f_FlushFileBuffers(CPU *c) {
     if (is_stdh(A0(c))) { fflush(NULL); c->rax = 1; return; }
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    fflush(o->f);
+    file_sync(o);
     c->rax = 1;
 }
 static void f_SetFilePointerEx(CPU *c) {                     /* h, distance (signed 64), new position out, method */
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_FILE || A3(c) > 2) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    if (fseek64(o->f, (int64_t)A1(c), A3(c) == 0 ? SEEK_SET : A3(c) == 1 ? SEEK_CUR : SEEK_END)) { f_error(131); c->rax = 0; return; }
+    int64_t pos = file_seek(o, (int64_t)A1(c), A3(c));
+    if (pos < 0) { f_error(131); c->rax = 0; return; }                  /* ERROR_NEGATIVE_SEEK */
     int64_t *np = A2(c) ? (int64_t *)void_guest64_mapped(A2(c), 8) : NULL;
-    if (np) *np = ftell64(o->f);
+    if (np) *np = pos;
     c->rax = 1;
 }
 static void f_SetFilePointer(CPU *c) {                       /* h, low (signed 32), high pointer or NULL, method */
@@ -288,8 +364,8 @@ static void f_SetFilePointer(CPU *c) {                       /* h, low (signed 3
     if (!o || o->type != OBJ_FILE || A3(c) > 2) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0xFFFFFFFFu; return; }
     int32_t *hi = A2(c) ? (int32_t *)void_guest64_mapped(A2(c), 4) : NULL;
     int64_t dist = hi ? (int64_t)((uint64_t)(uint32_t)*hi << 32 | (uint32_t)A1(c)) : (int64_t)(int32_t)A1(c);
-    if (fseek64(o->f, dist, A3(c) == 0 ? SEEK_SET : A3(c) == 1 ? SEEK_CUR : SEEK_END)) { f_error(131); c->rax = 0xFFFFFFFFu; return; }
-    int64_t pos = ftell64(o->f);
+    int64_t pos = file_seek(o, dist, A3(c));
+    if (pos < 0) { f_error(131); c->rax = 0xFFFFFFFFu; return; }
     if (hi) *hi = (int32_t)(pos >> 32);
     c->rax = (uint32_t)pos;
 }
@@ -297,21 +373,19 @@ static void f_GetFileSizeEx(CPU *c) {
     obj_t *o = obj_get(A0(c));
     int64_t *sz = (int64_t *)void_guest64_mapped(A1(c), 8);
     if (!o || o->type != OBJ_FILE || !sz) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    int64_t here = ftell64(o->f);
-    fseek64(o->f, 0, SEEK_END);
-    *sz = ftell64(o->f);
-    fseek64(o->f, here, SEEK_SET);
-    c->rax = 1;
+    *sz = file_size(o);
+    c->rax = *sz >= 0;
 }
 static void f_SetEndOfFile(CPU *c) {
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    fflush(o->f);
+    file_sync(o);
+    o->rbuf_len = 0;
 #ifdef _WIN32
     extern int _chsize_s(int, long long);
-    c->rax = _chsize_s(_fileno(o->f), ftell64(o->f)) == 0;
+    c->rax = _chsize_s(_fileno(o->f), o->pos) == 0;
 #else
-    c->rax = ftruncate(fileno(o->f), (off_t)ftell64(o->f)) == 0;
+    c->rax = ftruncate(fileno(o->f), (off_t)o->pos) == 0;
 #endif
 }
 static void f_GetFileTime(CPU *c) {                          /* creation, access, write: all report the same moment */
@@ -378,10 +452,7 @@ static void f_GetFileInformationByHandle(CPU *c) {           /* BY_HANDLE_FILE_I
     obj_t *o = obj_get(A0(c));
     uint8_t *p = (uint8_t *)void_guest64_mapped(A1(c), 52);
     if (!o || o->type != OBJ_FILE || !p) { f_error(o ? ERR_INVALID_PARAM : ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    int64_t here = ftell64(o->f);
-    fseek64(o->f, 0, SEEK_END);
-    uint64_t size = (uint64_t)ftell64(o->f);
-    fseek64(o->f, here, SEEK_SET);
+    uint64_t size = (uint64_t)file_size(o);
     memset(p, 0, 52);
     uint32_t attr = 0x80, links = 1, hi = (uint32_t)(size >> 32), lo = (uint32_t)size;
     uint64_t ft = ((uint64_t)time(NULL) + 11644473600ull) * 10000000ull;
@@ -394,10 +465,7 @@ static void f_GetFileInformationByHandle(CPU *c) {           /* BY_HANDLE_FILE_I
 static void f_CreateFileMappingA(CPU *c) {                   /* file, security, protect, size high, size low(stack 4), name */
     obj_t *f = obj_get(A0(c));
     if (!f || f->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    int64_t here = ftell64(f->f);
-    fseek64(f->f, 0, SEEK_END);
-    uint64_t size = (uint64_t)ftell64(f->f);
-    fseek64(f->f, here, SEEK_SET);
+    uint64_t size = (uint64_t)file_size(f);
     uint64_t want = ((uint64_t)(uint32_t)A3(c) << 32) | (uint32_t)FSTK(c, 4);
     uint64_t h = obj_new(OBJ_MAP, NULL);
     if (!h) { c->rax = 0; return; }
@@ -415,11 +483,7 @@ static void f_MapViewOfFile(CPU *c) {                        /* mapping, access,
     uint64_t va = void_vm64_alloc(bytes ? bytes : 1, 0x10000, VOID64_PROT_READ | VOID64_PROT_WRITE);
     uint8_t *dst = va ? (uint8_t *)void_guest64_mapped(va, bytes ? bytes : 1) : NULL;
     if (!dst) { f_error(8); c->rax = 0; return; }
-    int64_t here = ftell64(f->f);
-    fseek64(f->f, (int64_t)off, SEEK_SET);
-    size_t got = bytes ? fread(dst, 1, (size_t)bytes, f->f) : 0;
-    (void)got;
-    fseek64(f->f, here, SEEK_SET);
+    if (bytes) file_pread(f, (int64_t)off, dst, (size_t)bytes);
     c->rax = va;
 }
 static void f_UnmapViewOfFile(CPU *c) { c->rax = void_vm64_free(A0(c)) == 0; if (!c->rax) f_error(ERR_INVALID_PARAM); }
@@ -642,13 +706,13 @@ static void f_SetEvent(CPU *c) {
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
     o->signaled = 1; c->rax = 1;
-    void_sched64_notify();
+    void_sched64_notify_key((uint64_t)(uintptr_t)o);
 }
 static void f_ResetEvent(CPU *c) { obj_t *o = obj_get(A0(c)); if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; } o->signaled = 0; c->rax = 1; }
 static void f_PulseEvent(CPU *c) {                           /* wake the waiters now, leave it unsignalled */
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_EVENT) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
-    o->signaled = 1; void_sched64_notify(); void_sched64_yield(); o->signaled = 0; c->rax = 1;
+    o->signaled = 1; void_sched64_notify_key((uint64_t)(uintptr_t)o); void_sched64_yield(); o->signaled = 0; c->rax = 1;
 }
 static void f_CreateMutexA(CPU *c) {                         /* security, initial owner, name */
     uint64_t h = obj_new(OBJ_MUTEX, NULL);
@@ -658,7 +722,7 @@ static void f_CreateMutexA(CPU *c) {                         /* security, initia
 static void f_ReleaseMutex(CPU *c) {
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_MUTEX || o->owner_tid != cur_tid() || !o->owner_count) { f_error(288); c->rax = 0; return; }   /* ERROR_NOT_OWNER */
-    if (!--o->owner_count) { o->owner_tid = 0; void_sched64_notify(); }
+    if (!--o->owner_count) { o->owner_tid = 0; void_sched64_notify_key((uint64_t)(uintptr_t)o); }
     c->rax = 1;
 }
 static void f_CreateSemaphore(CPU *c) {                      /* security, initial, maximum, name */
@@ -676,7 +740,7 @@ static void f_ReleaseSemaphore(CPU *c) {                     /* handle, count, p
     int32_t *prev = (int32_t *)void_guest64_mapped(A2(c), 4);
     if (prev) *prev = o->sem_count;
     o->sem_count += n;
-    void_sched64_notify();
+    void_sched64_notify_key((uint64_t)(uintptr_t)o);
     c->rax = 1;
 }
 
@@ -723,7 +787,12 @@ static uint32_t wait_handles(const uint64_t *hs, uint32_t n, int all, uint32_t m
         if (!o || o->type == OBJ_FILE || o->type == OBJ_FIND || o->type == OBJ_MAP) { f_error(ERR_INVALID_HANDLE_); return WAIT_FAILED_; }
         w.hs[i] = hs[i];
     }
-    return void_sched64_wait(wait_ready, &w, ms == INFINITE_ ? UINT64_MAX : ms) ? w.result : WAIT_TIMEOUT_;
+    uint64_t keys[64];
+    for (uint32_t i = 0; i < n; i++) {
+        obj_t *o = obj_get(hs[i]);
+        keys[i] = o && o->type == OBJ_THREAD ? 0 : (uint64_t)(uintptr_t)o;     /* a thread's end wakes every waiter */
+    }
+    return void_sched64_wait_keys(wait_ready, &w, ms == INFINITE_ ? UINT64_MAX : ms, keys, (int)n) ? w.result : WAIT_TIMEOUT_;
 }
 static void f_WaitForSingleObject(CPU *c) { uint64_t h = A0(c); c->rax = wait_handles(&h, 1, 0, (uint32_t)A1(c)); }
 static void f_WaitForMultipleObjects(CPU *c) {               /* count, handles, wait all, ms */

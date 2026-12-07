@@ -124,7 +124,8 @@ static void cs_take(uint8_t *p, uint64_t me) {
 }
 static void cs_enter(uint8_t *p) {
     cs_wait w = { p, rd_gs32(TEB64_TID) };
-    if (!cs_free_for(&w)) void_sched64_wait(cs_free_for, &w, UINT64_MAX);
+    uint64_t key = (uint64_t)(uintptr_t)p;
+    if (!cs_free_for(&w)) void_sched64_wait_keys(cs_free_for, &w, UINT64_MAX, &key, 1);
     cs_take(p, w.me);
 }
 static int cs_leave(uint8_t *p) {                               /* returns 1 when the section became free */
@@ -137,7 +138,7 @@ static int cs_leave(uint8_t *p) {                               /* returns 1 whe
     return 0;
 }
 static void k_EnterCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p) cs_enter(p); }
-static void k_LeaveCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p && cs_leave(p)) void_sched64_notify(); }
+static void k_LeaveCriticalSection(CPU *c) { uint8_t *p = (uint8_t *)gp(A0(c), 40); if (p && cs_leave(p)) void_sched64_notify_key((uint64_t)(uintptr_t)p); }
 static void k_TryEnterCriticalSection(CPU *c) {
     uint8_t *p = (uint8_t *)gp(A0(c), 40);
     cs_wait w = { p, rd_gs32(TEB64_TID) };
@@ -201,14 +202,15 @@ typedef struct { uint64_t *w; int shared; uint64_t seen; } srw_wait;
 static int srw_free(void *a) { srw_wait *x = (srw_wait *)a; return x->shared ? !(*x->w & 1) : !*x->w; }
 static void srw_acquire(uint64_t *w, int shared) {
     srw_wait x = { w, shared, 0 };
-    if (!srw_free(&x)) void_sched64_wait(srw_free, &x, UINT64_MAX);
+    uint64_t key = (uint64_t)(uintptr_t)w;
+    if (!srw_free(&x)) void_sched64_wait_keys(srw_free, &x, UINT64_MAX, &key, 1);
     if (shared) *w += 2; else *w = 1;
 }
 static void k_InitializeSRWLock(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
 static void k_AcquireSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) srw_acquire(w, 0); }
 static void k_AcquireSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w) srw_acquire(w, 1); }
-static void k_ReleaseSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) { *w = 0; void_sched64_notify(); } }
-static void k_ReleaseSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w && *w >= 2) { *w -= 2; void_sched64_notify(); } }
+static void k_ReleaseSRWLockExclusive(CPU *c) { uint64_t *w = word(A0(c)); if (w) { *w = 0; void_sched64_notify_key((uint64_t)(uintptr_t)w); } }
+static void k_ReleaseSRWLockShared(CPU *c) { uint64_t *w = word(A0(c)); if (w && *w >= 2) { *w -= 2; void_sched64_notify_key((uint64_t)(uintptr_t)w); } }
 static void k_TryAcquireSRWLockExclusive(CPU *c) {
     uint64_t *w = word(A0(c));
     c->rax = (w && !*w) ? (*w = 1, 1) : 0;
@@ -220,7 +222,7 @@ static void k_TryAcquireSRWLockShared(CPU *c) {
 /* A condition variable word counts wake-ups; a sleeper waits for the count to change. Waking everyone is a legal
  * answer to a wake-one (a sleeper may always return early), so one counter serves both calls. */
 static void k_InitializeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); if (w) *w = 0; }
-static void k_WakeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); if (w) { (*w)++; void_sched64_notify(); } }
+static void k_WakeConditionVariable(CPU *c) { uint64_t *w = word(A0(c)); if (w) { (*w)++; void_sched64_notify_key((uint64_t)(uintptr_t)w); } }
 static int cv_woken(void *a) { srw_wait *x = (srw_wait *)a; return *x->w != x->seen; }
 static void cv_sleep(CPU *c, int on_srw) {                      /* cv, lock, milliseconds, flags */
     uint64_t *cv = word(A0(c));
@@ -234,8 +236,9 @@ static void cv_sleep(CPU *c, int on_srw) {                      /* cv, lock, mil
     int32_t saved_rec = 0;
     if (on_srw) { if (shared) { if (*srw >= 2) *srw -= 2; } else *srw = 0; }
     else { memcpy(&saved_rec, cs + 12, 4); for (int32_t i = 0; i < saved_rec; i++) cs_leave(cs); }
-    void_sched64_notify();
-    int woke = void_sched64_wait(cv_woken, &x, ms == 0xFFFFFFFFu ? UINT64_MAX : ms);
+    void_sched64_notify_key(on_srw ? (uint64_t)(uintptr_t)srw : (uint64_t)(uintptr_t)cs);
+    uint64_t key = (uint64_t)(uintptr_t)cv;
+    int woke = void_sched64_wait_keys(cv_woken, &x, ms == 0xFFFFFFFFu ? UINT64_MAX : ms, &key, 1);
     if (on_srw) srw_acquire(srw, shared);
     else { cs_enter(cs); for (int32_t i = 1; i < saved_rec; i++) cs_take(cs, rd_gs32(TEB64_TID)); }
     if (!woke) set_last_error(1460);                            /* ERROR_TIMEOUT */

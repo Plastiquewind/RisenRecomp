@@ -40,8 +40,16 @@ static void fatal(const char *fmt, uint64_t a, const char *s1, const char *s2) {
     g_fatal(buf);
 }
 
+/* A direct-mapped cache in front of find_body(): every indirect guest call and every import comes through here,
+ * hundreds of thousands of times a second, and a binary search per table costs a fifth of the CPU while the game
+ * loads. It remembers misses as well (an import is no lifted body), so a new table empties it. Only the thread
+ * holding the guest lock dispatches, so the cache needs no lock of its own. */
+#define BODY_CACHE 8192                          /* 128 KB: it has to stay in the CPU caches */
+static struct { uint64_t va; void (*fn)(CPU *); } g_body_cache[BODY_CACHE];
+
 int void_dispatch64_add(const void_entry64_t *table, uint32_t count) {
     if (g_ntables >= MAX_TABLES) return -1;
+    memset(g_body_cache, 0, sizeof g_body_cache);
     g_tables[g_ntables].t = table;
     g_tables[g_ntables].n = count;
     g_ntables++;
@@ -169,6 +177,14 @@ static void (*find_body(uint64_t target))(CPU *) {
     return NULL;
 }
 
+static void (*find_body_cached(uint64_t target))(CPU *) {
+    size_t k = (size_t)((target >> 2) ^ (target >> 17)) & (BODY_CACHE - 1);
+    if (g_body_cache[k].va == target) return g_body_cache[k].fn;
+    void (*fn)(CPU *) = find_body(target);
+    g_body_cache[k].fn = fn; g_body_cache[k].va = target;         /* misses too: imports are no lifted body */
+    return fn;
+}
+
 /* The last guest call targets, newest last: what a fault report shows to say where the guest was. */
 #define HIST 64
 static uint64_t g_hist[HIST];
@@ -185,8 +201,8 @@ uint64_t void_dispatch64_import_target(void) { return g_cur_import; }
 
 void dispatch(CPU *c, uint64_t target) {
     g_hist[g_nhist++ % HIST] = target;
-    if (void_sched64_multi && ++void_sched64_ticks >= 4000) void_sched64_preempt();   /* let a queued thread run */
-    void (*fn)(CPU *) = find_body(target);
+    if (void_sched64_multi && ++void_sched64_ticks >= 20000) void_sched64_preempt();   /* let a queued thread run */
+    void (*fn)(CPU *) = find_body_cached(target);
     if (fn) { fn(c); return; }
     const bind_t *b;
     uint32_t i;

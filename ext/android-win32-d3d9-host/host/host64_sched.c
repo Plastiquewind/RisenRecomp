@@ -3,12 +3,18 @@
  * Every guest thread is a host thread, but only the one holding the guest lock runs guest code, so the lifted code,
  * the heap, the handle table and every shim keep working without locks of their own. The lock is a FIFO ticket lock.
  * A thread gives it up when it blocks (waits, Sleep, a contended critical section), when it yields, and every
- * few thousand guest calls if another thread is queued for it, so a spin loop that calls anything still lets the
+ * twenty thousand guest calls if another thread is queued for it, so a spin loop that calls anything still lets the
  * others run. Atomic instructions stay atomic because the lock is only given up between instructions.
  *
- * Blocking is "wait until a predicate holds": the waiter drops the guest lock, sleeps on one condition variable and
- * takes the lock back to test the predicate. Whatever changes guest-visible synchronisation state calls
- * void_sched64_notify(). All guest threads blocked with no timeout in sight is reported as a deadlock.
+ * Blocking is "wait until a predicate holds": the waiter drops the guest lock, sleeps on a condition variable of its
+ * own kind and takes the lock back to test the predicate. Whatever changes guest-visible synchronisation state calls
+ * void_sched64_notify(), which counts a generation and wakes the waiters; a waiter goes back for the guest lock only
+ * when the generation moved or its timeout ran out. Handing the guest lock from one running thread to the next wakes
+ * only the threads queued for it, so a dozen idle workers do not each take a turn at every hand-over.
+ * All guest threads blocked with no timeout in sight is reported as a deadlock.
+ *
+ * A failed LOCK CMPXCHG in lifted code calls void_sched64_contended() (the lifter's RECOMP_CONTENDED hook): the value
+ * it waits for can only change once another guest thread runs, so a spin loop hands the guest lock over.
  *
  * Host primitives: Windows (the desktop harness, which includes <windows.h> first) or POSIX threads. */
 #include "host64.h"
@@ -25,6 +31,7 @@ static void hm_lock(hmutex *m) { EnterCriticalSection(m); }
 static void hm_unlock(hmutex *m) { LeaveCriticalSection(m); }
 static void hc_wait(hcond *c, hmutex *m, uint64_t ms) { SleepConditionVariableCS(c, m, ms > 0xFFFFFFF0ull ? 0xFFFFFFF0u : (DWORD)ms); }
 static void hc_broadcast(hcond *c) { WakeAllConditionVariable(c); }
+static void hc_init(hcond *c) { InitializeConditionVariable(c); }
 static uint64_t now_ms(void) { return GetTickCount64(); }
 typedef struct { void (*fn)(void *); void *arg; } hstart;
 static DWORD WINAPI host_main(LPVOID p) { hstart s = *(hstart *)p; free(p); s.fn(s.arg); return 0; }
@@ -57,6 +64,10 @@ static void hc_wait(hcond *c, hmutex *m, uint64_t ms) {
     pthread_cond_timedwait(c, m, &t);
 }
 static void hc_broadcast(hcond *c) { pthread_cond_broadcast(c); }
+static void hc_init(hcond *c) {
+    pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &a);
+}
 typedef struct { void (*fn)(void *); void *arg; } hstart;
 static void *host_main(void *p) { hstart s = *(hstart *)p; free(p); s.fn(s.arg); return NULL; }
 static int h_spawn(void (*fn)(void *), void *arg, uint64_t stack) {
@@ -72,12 +83,23 @@ static void h_exit_thread(void) { pthread_exit(NULL); }
 #endif
 
 static hmutex g_m;
-static hcond g_cv;
+static hcond g_cv;                             /* the guest lock changed hands */
+static hcond g_wcv;                            /* synchronisation state changed: blocked waiters test their predicates */
+static uint64_t g_state;                       /* the generation of that state, under g_m */
 static int g_init;
 static uint64_t g_next_ticket, g_serving;      /* the guest lock: a FIFO ticket lock, under g_m */
 static int g_nthreads = 1;                     /* live guest threads, the main one included */
 static int g_nblocked, g_ntimed;               /* threads asleep on g_cv, and how many of those have a timeout */
 static uint64_t g_activity;
+/* What the blocked threads wait on, counted by key (the address of a lock, an event's object): a change nobody
+ * waits for wakes nobody. Changed and read only by the thread holding the guest lock. */
+#define WATCH_BUCKETS 256
+static uint32_t g_watch[WATCH_BUCKETS], g_watch_all;
+static unsigned watch_bucket(uint64_t key) { return (unsigned)((key >> 3) ^ (key >> 11) ^ (key >> 19)) & (WATCH_BUCKETS - 1); }
+static void watch(const uint64_t *keys, int n, int d) {
+    if (!n) { g_watch_all += (uint32_t)d; return; }
+    for (int i = 0; i < n; i++) g_watch[watch_bucket(keys[i])] += (uint32_t)d;
+}
 int void_sched64_multi;
 unsigned void_sched64_ticks;
 
@@ -91,14 +113,15 @@ void void_sched64_init(void) {
     if (g_init) return;
     g_init = 1;
     hm_init(&g_m, &g_cv);
+    hc_init(&g_wcv);
     g_next_ticket = 1; g_serving = 0;          /* the caller (the main thread) holds ticket 0 */
 }
 
+static void state_changed(void) { g_state++; g_activity++; hc_broadcast(&g_wcv); }   /* g_m held */
 void void_sched64_notify(void) {
     if (!g_nblocked) return;
     hm_lock(&g_m);
-    g_activity++;
-    hc_broadcast(&g_cv);
+    state_changed();
     hm_unlock(&g_m);
 }
 
@@ -108,31 +131,50 @@ void void_sched64_yield(void) {
     if (g_next_ticket - g_serving > 1) { gil_release(); gil_acquire(); }
     hm_unlock(&g_m);
 }
+void void_sched64_notify_key(uint64_t key) {
+    if (g_watch_all || g_watch[watch_bucket(key)]) void_sched64_notify();
+}
 void void_sched64_preempt(void) { void_sched64_ticks = 0; void_sched64_yield(); }
+void void_sched64_contended(void) {
+    if (!void_sched64_multi) return;
+    if (*(volatile uint64_t *)&g_next_ticket - *(volatile uint64_t *)&g_serving <= 1) return;   /* nobody queued */
+    void_sched64_preempt();
+}
 
 int void_sched64_wait(int (*ready)(void *), void *arg, uint64_t timeout_ms) {
+    return void_sched64_wait_keys(ready, arg, timeout_ms, NULL, 0);
+}
+int void_sched64_wait_keys(int (*ready)(void *), void *arg, uint64_t timeout_ms, const uint64_t *keys, int nkeys) {
     if (ready(arg)) return 1;
     if (!g_init) { if (timeout_ms) void_host64_fatal("a wait would block forever (the scheduler is not initialised)"); return 0; }
     int timed = timeout_ms != UINT64_MAX;
     uint64_t deadline = timed ? now_ms() + timeout_ms : 0, idle_since = 0, seen = 0;
+    watch(keys, nkeys, 1);
     hm_lock(&g_m);
     for (;;) {
-        if (ready(arg)) { hm_unlock(&g_m); return 1; }
+        if (ready(arg)) { hm_unlock(&g_m); watch(keys, nkeys, -1); return 1; }
         uint64_t left = 0;
         if (timed) {
             uint64_t n = now_ms();
-            if (n >= deadline) { hm_unlock(&g_m); return 0; }
+            if (n >= deadline) { hm_unlock(&g_m); watch(keys, nkeys, -1); return 0; }
             left = deadline - n;
         }
         g_nblocked++; if (timed) g_ntimed++;
+        uint64_t gen = g_state;
         gil_release();
-        uint64_t chunk = timed ? left : 5000;
-        if (chunk > 5000) chunk = 5000;
-        hc_wait(&g_cv, &g_m, chunk);
-        if (!timed && g_nblocked == g_nthreads && !g_ntimed) {      /* every thread asleep, none with a timeout */
-            if (seen == g_activity) { if (!idle_since) idle_since = now_ms(); }
-            else { seen = g_activity; idle_since = 0; }
-            if (idle_since && now_ms() - idle_since >= 4000) { hm_unlock(&g_m); void_host64_fatal("deadlock: every guest thread is waiting"); return 0; }
+        while (g_state == gen) {                                    /* asleep until the state moves or time is up */
+            uint64_t chunk = 5000;
+            if (timed) {
+                uint64_t n = now_ms();
+                if (n >= deadline) break;
+                if (deadline - n < chunk) chunk = deadline - n;
+            }
+            hc_wait(&g_wcv, &g_m, chunk);
+            if (!timed && g_nblocked == g_nthreads && !g_ntimed) {  /* every thread asleep, none with a timeout */
+                if (seen == g_activity) { if (!idle_since) idle_since = now_ms(); }
+                else { seen = g_activity; idle_since = 0; }
+                if (idle_since && now_ms() - idle_since >= 4000) { hm_unlock(&g_m); void_host64_fatal("deadlock: every guest thread is waiting"); return 0; }
+            }
         }
         g_nblocked--; if (timed) g_ntimed--;
         gil_acquire();
@@ -170,7 +212,8 @@ static void thread_finish(struct void_hthread *h, uint32_t code) {   /* the gues
     hm_lock(&g_m);
     g_nthreads--;
     if (g_nthreads <= 1) void_sched64_multi = 0;
-    gil_release();                             /* wakes the waiters, which test their predicates */
+    state_changed();                           /* wakes the waiters, which test their predicates */
+    gil_release();
     hm_unlock(&g_m);
 }
 static int is_resumed(void *a) { return !((struct void_hthread *)a)->suspended; }

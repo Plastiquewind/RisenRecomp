@@ -218,8 +218,13 @@ void void_sched64_register(void);                /* CreateThread, Sleep, ...: af
 void void_sched64_init(void);                    /* the calling thread becomes the first guest thread */
 int void_sched64_wait(int (*ready)(void *), void *arg, uint64_t timeout_ms);   /* 1 ready, 0 timed out */
 void void_sched64_notify(void);
+/* The same, for waits that name what they wait on (keys: addresses of locks, event objects) and for changes of one
+ * such thing: a change nobody waits for then wakes nobody. */
+int void_sched64_wait_keys(int (*ready)(void *), void *arg, uint64_t timeout_ms, const uint64_t *keys, int nkeys);
+void void_sched64_notify_key(uint64_t key);
 void void_sched64_yield(void);
 void void_sched64_preempt(void);
+void void_sched64_contended(void);              /* RECOMP_CONTENDED: a LOCK CMPXCHG failed */
 void void_sched64_sleep(uint32_t ms);
 extern int void_sched64_multi;                   /* more than one guest thread is alive */
 extern unsigned void_sched64_ticks;              /* guest calls since the last preemption check */
@@ -244,6 +249,10 @@ int void_hlsl_compile(const char *source, size_t size, const char *entry, const 
     const char *const *macro_names, const char *const *macro_values, unsigned macro_count,
     const char *const *include_names, const unsigned char *const *include_data, const uint32_t *include_sizes,
     unsigned include_count, void **code, size_t *code_size, char **messages);
+int void_hlsl_preprocess(const char *source, size_t size,
+    const char *const *macro_names, const char *const *macro_values, unsigned macro_count,
+    const char *const *include_names, const unsigned char *const *include_data, const uint32_t *include_sizes,
+    unsigned include_count, char **text, size_t *text_size, char **messages);
 
 /* The import sentinel the shim now running was called through: lets one shim serve many imports (COM method tables). */
 uint64_t void_dispatch64_import_target(void);
