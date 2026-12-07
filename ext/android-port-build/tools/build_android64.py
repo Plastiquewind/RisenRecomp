@@ -6,8 +6,9 @@ bridge (libport_dxvk.a) and the shader compiler (vkd3d). Needs the native librar
     python ext/android-port-native-libs/tools/build_dxvk.py
     python ext/android-port-native-libs/tools/build_vkd3d.py
 
-The lifted sources are the bulk of the work (every file compiles apart, objects are cached by their inputs): -O1 by
-default, since -O2 of a few gigabytes of C is hours; --opt 2 when the build time is worth it.
+The lifted sources are the bulk of the work (every file compiles apart, objects are cached by their inputs): -O2 by
+default, which costs little more build time than -O1 (the largest file, ~450 MB of C, 69 s against 50 s) and runs
+the game faster; --opt 1 for a quicker build while bringing a game up.
 
     python ext/android-port-build/tools/build_android64.py [--opt N] [--opt-module ID=N ...] [--jobs N] [--output PATH]
 
@@ -48,8 +49,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--generated", type=Path, default=ROOT / "generated")
     parser.add_argument("--output", type=Path, default=ROOT / "build/android" / port.LIBRARY_FILE)
-    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
-    parser.add_argument("--opt", type=int, default=1, choices=(0, 1, 2), help="optimisation level of the lifted code")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--opt", type=int, default=2, choices=(0, 1, 2), help="optimisation level of the lifted code")
     parser.add_argument("--opt-module", action="append", default=[], metavar="ID=N",
                         help="optimisation level of one lifted module (MODULE64 id), repeatable")
     args = parser.parse_args()
@@ -77,9 +78,7 @@ def main():
     # ARMv8.2: the LSE atomics inline, as the 32-bit build (every 64-bit Android SoC since 2018).
     common = [TARGET, "-march=armv8.2-a", f"-O{args.opt}", "-fno-strict-aliasing", "-fwrapv", "-fvisibility=hidden",
               "-fPIC", "-ffp-contract=off", "-fno-math-errno", "-g0", "-std=gnu11", "-DRECOMP_TLS=_Thread_local",
-              "-I" + str(CPU64),
-              # The host runs one guest thread at a time: a failed LOCK CMPXCHG hands the guest lock over.
-              "-DRECOMP_CONTENDED=void_sched64_contended"]
+              "-I" + str(CPU64)]
     tasks = []   # (source, flags)
     modules = module_ids(generated)
     unknown = set(module_opt) - {ident for ident, _ in modules}
