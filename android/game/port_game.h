@@ -26,7 +26,7 @@
 #define PORT_GAME_EXE "Risen.exe"                           /* the Steam build is 64-bit */
 #define PORT_GAME_EXE_PATH PORT_GAME_ROOT "\\" PORT_GAME_BIN "\\" PORT_GAME_EXE
 /* The arguments after the executable when nothing else gives a command line. */
-#define PORT_GAME_ARGS ""                                   /* TODO */
+#define PORT_GAME_ARGS "-nosplash "                         /* as the Windows build is launched by its launcher */
 /* The game's data and userdata when no launcher passes folders (the command-line build). */
 #define PORT_GAME_STORAGE "/sdcard/Risen"
 
