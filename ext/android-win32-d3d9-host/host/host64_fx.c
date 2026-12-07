@@ -37,6 +37,7 @@ struct fx_param {
     float *val;                                 /* rows*cols*max(1,elems) 4-byte values, as the application set them */
     uint64_t handle;                            /* guest name string */
     uint64_t texture;                           /* a texture parameter: what SetTexture stored */
+    int touched;                                /* the game set or read a value: until then the device keeps the game's own constants */
     char sampler_texture[64];                   /* a sampler: the texture parameter it reads */
     int nann; fx_ann ann[FX_MAX_ANN];
     uint64_t *elem_handles;                     /* handles of the array elements, made on first use */
@@ -75,7 +76,31 @@ typedef struct {
     int in_effect, in_pass, pass;
     fx_shader *vs, *ps;                         /* the compiled shaders of the pass in progress */
     uint32_t generation, uploaded;              /* value changes since the last constant upload */
+    uint64_t manager;                           /* the ID3DXEffectStateManager the game set, which receives every state change in the device's place */
 } fx_effect;
+
+/* A state change of a pass goes to the game's ID3DXEffectStateManager when it set one (the game's own code then decides what
+ * the device sees), otherwise to the device. Device slot -> manager slot. The manager's methods, in d3dx9effect.h order:
+ * 3 SetTransform, 4 SetMaterial, 5 SetLight, 6 LightEnable, 7 SetRenderState, 8 SetTexture, 9 SetTextureStageState,
+ * 10 SetSamplerState, 11 SetNPatchMode, 12 SetFVF, 13 SetVertexShader, 14-16 SetVertexShaderConstantF/I/B,
+ * 17 SetPixelShader, 18-20 SetPixelShaderConstantF/I/B. */
+static uint64_t fx_state_call(CPU *c, fx_effect *e, int device_slot, const uint64_t *av, int n) {
+    static const struct { int dev, mgr; } map[] = {
+        { 57, 7 }, { 69, 10 }, { 65, 8 }, { 92, 13 }, { 107, 17 }, { 94, 14 }, { 109, 18 }, { 98, 16 }, { 113, 20 }, { 96, 15 }, { 111, 19 },
+    };
+    if (e->manager)
+        for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+            if (map[i].dev == device_slot) {
+                if (getenv("HOST64_TRACE_FX")) {
+                    const uint64_t *mo = (const uint64_t *)void_guest64_mapped(e->manager, 16);
+                    fprintf(stderr, "[fx] manager %llx (field 8 = %llx) slot %d (%llx %llx %llx)\n", (unsigned long long)e->manager,
+                            mo ? (unsigned long long)mo[1] : 0ull, map[i].mgr, n > 0 ? (unsigned long long)av[0] : 0ull,
+                            n > 1 ? (unsigned long long)av[1] : 0ull, n > 2 ? (unsigned long long)av[2] : 0ull);
+                }
+                return tx_com(c, e->manager, map[i].mgr, av, n);
+            }
+    return tx_com(c, e->device, device_slot, av, n);
+}
 
 static int fx_ci(const char *a, const char *b) {
     for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) break;
@@ -496,6 +521,12 @@ static fx_ref fx_resolve(fx_effect *e, uint64_t h) {
     }
     const char *name = (const char *)void_guest64_mapped(h, 1);               /* not one of ours: a name */
     if (name) {
+        if (getenv("HOST64_TRACE_FX")) {
+            static char seen[200][48]; static int n;
+            int k = 0;
+            while (k < n && strncmp(seen[k], name, 47)) k++;
+            if (k == n && n < 200) { strncpy(seen[n++], name, 47); fprintf(stderr, "[fx] the game passes the name '%.47s'\n", name); }
+        }
         for (int i = 0; i < e->m->nparams; i++) if (!strcmp(e->m->params[i].name, name)) { r.kind = FXR_PARAM; r.a = i; return r; }
         for (int i = 0; i < e->m->ntechs; i++) if (!strcmp(e->m->techs[i].name, name)) { r.kind = FXR_TECH; r.a = i; return r; }
     }
@@ -507,12 +538,25 @@ static fx_effect *fxs(CPU *c) { return (fx_effect *)dx_state(c); }
 static uint64_t *fx_out(uint64_t va) { return (uint64_t *)void_guest64_mapped(va, 8); }
 static float *fx_storage(fx_effect *e, fx_ref r, uint32_t *bytes, fx_param **pp) {
     e->generation++;
-    if (r.kind == FXR_PARAM) { fx_param *p = &e->m->params[r.a]; *bytes = p->bytes; *pp = p; return p->val; }
+    if (r.kind == FXR_PARAM) {
+        fx_param *p = &e->m->params[r.a]; *bytes = p->bytes; *pp = p; p->touched = 1;
+        if (getenv("HOST64_TRACE_FX")) {
+            static char names[200][48]; static int n;
+            int k = 0;
+            while (k < n && strncmp(names[k], p->name, 47)) k++;
+            if (k == n && n < 200) { strncpy(names[n++], p->name, 47); fprintf(stderr, "[fx] a value is set on %s\n", p->name); }
+        }
+        return p->val;
+    }
     if (r.kind == FXR_ELEM) {
-        fx_param *p = &e->m->params[r.a];
+        fx_param *p = &e->m->params[r.a]; p->touched = 1;
         uint32_t per = (uint32_t)(p->rows * p->cols) * 4;
         *bytes = per; *pp = p;
         return p->val ? p->val + (size_t)r.b * (size_t)(p->rows * p->cols) : NULL;
+    }
+    if (getenv("HOST64_TRACE_FX")) {
+        static int seen;
+        if (seen++ < 40) fprintf(stderr, "[fx] a Set call found no storage (handle kind %d)\n", (int)r.kind);
     }
     return NULL;
 }
@@ -596,8 +640,20 @@ static void fxe_get_parameter(CPU *c) {                         /* parent, index
 }
 static void fxe_get_parameter_by_name(CPU *c) {                 /* parent, name */
     fx_effect *e = fxs(c);
-    const char *name = (const char *)void_guest64_mapped(A2(c), 1);
-    if (!e || !name) { c->rax = 0; return; }
+    const char *name = A2(c) ? (const char *)void_guest64_mapped(A2(c), 1) : NULL;
+    if (!e) { c->rax = 0; return; }
+    if (!A2(c)) {                                               /* no name: D3DX returns the handle of the parameter named by the first argument, */
+        fx_ref r = fx_resolve(e, A1(c));                        /* which may be a name string (an engine looks parameters up this way) */
+        c->rax = r.kind == FXR_PARAM ? e->m->params[r.a].handle : r.kind == FXR_ELEM ? e->m->params[r.a].elem_handles[r.b] : 0;
+        return;
+    }
+    if (!name) { c->rax = 0; return; }
+    if (getenv("HOST64_TRACE_FX")) {
+        static char seen[160][48]; static int n;
+        int k = 0;
+        while (k < n && strncmp(seen[k], name, 47)) k++;
+        if (k == n && n < 160) { strncpy(seen[n++], name, 47); fprintf(stderr, "[fx] GetParameterByName %s\n", name); }
+    }
     for (int i = 0; i < e->m->nparams; i++) if (!strcmp(e->m->params[i].name, name)) { c->rax = e->m->params[i].handle; return; }
     c->rax = 0;
 }
@@ -675,6 +731,20 @@ static void fxe_set_value(CPU *c) {                             /* handle, data,
     uint32_t bytes; fx_param *p;
     float *dst = e ? fx_storage(e, fx_resolve(e, A1(c)), &bytes, &p) : NULL;
     const void *src = void_guest64_mapped(A2(c), A3(c) ? A3(c) : 1);
+    if (!dst) {                                                 /* an object parameter (texture, sampler) has no value storage: the data is the object pointer */
+        fx_ref r = e ? fx_resolve(e, A1(c)) : (fx_ref){0};
+        if (getenv("HOST64_TRACE_FX")) {
+            static int seen;
+            if (seen++ < 40) fprintf(stderr, "[fx] SetValue on no storage: %s, data %llx, %llu bytes\n", r.kind == FXR_PARAM ? e->m->params[r.a].name : "NOT A PARAMETER",
+                                     (unsigned long long)A2(c), (unsigned long long)A3(c));
+        }
+        if (r.kind == FXR_PARAM && e->m->params[r.a].cls == FXC_OBJECT && src && A3(c) >= 8 &&
+            e->m->params[r.a].type >= FXT_TEXTURE && e->m->params[r.a].type <= FXT_TEXTURECUBE) {
+            e->m->params[r.a].texture = *(const uint64_t *)src;
+            c->rax = DX_OK;
+            return;
+        }
+    }
     if (!dst || !src) { c->rax = 0x8876086Cu; return; }
     memcpy(dst, src, A3(c) < bytes ? A3(c) : bytes);
     c->rax = DX_OK;
@@ -805,8 +875,16 @@ static void fxe_get_string(CPU *c) { uint64_t *pv = fx_out(A2(c)); if (pv) *pv =
 static void fxe_set_texture(CPU *c) {                           /* handle, texture */
     fx_effect *e = fxs(c);
     fx_ref r = e ? fx_resolve(e, A1(c)) : (fx_ref){0};
+    if (getenv("HOST64_TRACE_FX")) {
+        static char names[64][64]; static int n;
+        const char *pn = r.kind == FXR_PARAM ? e->m->params[r.a].name : "NOT A PARAMETER";
+        int k = 0;
+        while (k < n && strcmp(names[k], pn)) k++;
+        if (k == n && n < 64) { strncpy(names[n++], pn, 63); fprintf(stderr, "[fx] SetTexture names a new parameter: %s (texture %llx)\n", pn, (unsigned long long)A2(c)); }
+    }
     if (r.kind != FXR_PARAM) { c->rax = 0x8876086Cu; return; }
     e->m->params[r.a].texture = A2(c);
+    e->generation++;                                            /* CommitChanges inside a pass binds the new texture */
     c->rax = DX_OK;
 }
 static void fxe_get_texture(CPU *c) {
@@ -1099,7 +1177,7 @@ static void fx_apply_render_states(CPU *c, fx_effect *e, const fx_pass *ps) {
         uint32_t v;
         if (id < 0) { static int seen; if (seen++ < 20) fprintf(stderr, "[fx] pass state %s is not applied\n", st->name); continue; }
         if (!fx_state_value(e->m, fam, st->value, &v)) { fprintf(stderr, "[fx] pass state %s = %s is not understood\n", st->name, st->value); continue; }
-        { uint64_t av[2] = { (uint64_t)id, v }; tx_com(c, e->device, 57, av, 2); }
+        { uint64_t av[2] = { (uint64_t)id, v }; fx_state_call(c, e, 57, av, 2); }
     }
 }
 static void fx_apply_sampler(CPU *c, fx_effect *e, const fx_param *sp, uint32_t stage) {
@@ -1109,10 +1187,17 @@ static void fx_apply_sampler(CPU *c, fx_effect *e, const fx_param *sp, uint32_t 
         uint32_t v;
         if (id < 0 || !fx_state_value(e->m, fam, sp->sstates[i].value, &v)) continue;
         uint64_t av[3] = { stage, (uint64_t)id, v };
-        tx_com(c, e->device, 69, av, 3);
+        fx_state_call(c, e, 69, av, 3);
     }
     fx_param *tp = sp->sampler_texture[0] ? fx_find_param(e->m, sp->sampler_texture) : NULL;
-    if (tp && tp->texture) { uint64_t av[2] = { stage, tp->texture }; tx_com(c, e->device, 65, av, 2); }
+    /* The texture is the one the sampler names, or one the game set on the sampler parameter itself (SetTexture accepts either). */
+    uint64_t tex = tp && tp->texture ? tp->texture : sp->texture;
+    if (tex) { uint64_t av[2] = { stage, tex }; fx_state_call(c, e, 65, av, 2); }
+    else if (getenv("HOST64_TRACE_FX")) {
+        static int seen;
+        if (seen++ < 40) fprintf(stderr, "[fx] sampler %s (stage %u) has no texture; names texture parameter '%s'%s\n", sp->name, stage,
+                                 sp->sampler_texture, tp ? " (found, empty)" : sp->sampler_texture[0] ? " (not found)" : "");
+    }
 }
 
 static void fx_upload_constants(CPU *c, fx_effect *e, fx_shader *sh, int vs, int with_samplers) {
@@ -1121,7 +1206,7 @@ static void fx_upload_constants(CPU *c, fx_effect *e, fx_shader *sh, int vs, int
     if (!buf) return;
     for (int i = 0; i < sh->nconst; i++) {
         fx_param *p = fx_find_param(e->m, sh->consts[i].name);
-        if (!p) continue;
+        if (!p || (!p->touched && sh->consts[i].regset != 3)) continue;   /* never set by the game: leave the device's constants alone */
         int idx = sh->consts[i].index, cnt = sh->consts[i].count;
         if (sh->consts[i].regset == 3) {                        /* sampler: the stage is the register */
             if (with_samplers) fx_apply_sampler(c, e, p, vs ? 257u + (uint32_t)idx : (uint32_t)idx);
@@ -1134,17 +1219,17 @@ static void fx_upload_constants(CPU *c, fx_effect *e, fx_shader *sh, int vs, int
             if (n <= 0) continue;
             memcpy(buf, regs, (size_t)n * 16);
             uint64_t av[3] = { (uint64_t)idx, scratch, (uint64_t)n };
-            tx_com(c, e->device, vs ? 94 : 109, av, 3);
+            fx_state_call(c, e, vs ? 94 : 109, av, 3);
         } else if (sh->consts[i].regset == 0 && p->val) {       /* bool */
             int32_t *bi = (int32_t *)buf;
             for (int k = 0; k < cnt && k < (p->elems ? p->elems : 1); k++) { int32_t v; memcpy(&v, &p->val[k], 4); bi[k] = v != 0; }
             uint64_t av[3] = { (uint64_t)idx, scratch, (uint64_t)cnt };
-            tx_com(c, e->device, vs ? 98 : 113, av, 3);
+            fx_state_call(c, e, vs ? 98 : 113, av, 3);
         } else if (sh->consts[i].regset == 1 && p->val) {       /* int4 */
             int32_t *ii = (int32_t *)buf;
             for (int k = 0; k < cnt; k++) { int32_t v; memcpy(&v, &p->val[k < (p->elems ? p->elems : 1) ? k : 0], 4); ii[k * 4] = v; ii[k * 4 + 1] = ii[k * 4 + 2] = ii[k * 4 + 3] = 0; }
             uint64_t av[3] = { (uint64_t)idx, scratch, (uint64_t)cnt };
-            tx_com(c, e->device, vs ? 96 : 111, av, 3);
+            fx_state_call(c, e, vs ? 96 : 111, av, 3);
         }
     }
 }
@@ -1156,8 +1241,8 @@ static uint32_t fx_apply_pass(CPU *c, fx_effect *e, fx_pass *ps) {
     uint64_t gv = vs ? fx_device_shader(c, e, vs, 1) : 0, gp = pxs ? fx_device_shader(c, e, pxs, 0) : 0;
     e->vs = vs; e->ps = pxs;
     fx_apply_render_states(c, e, ps);
-    { uint64_t av[1] = { gv }; tx_com(c, e->device, 92, av, 1); }
-    { uint64_t av[1] = { gp }; tx_com(c, e->device, 107, av, 1); }
+    { uint64_t av[1] = { gv }; fx_state_call(c, e, 92, av, 1); }
+    { uint64_t av[1] = { gp }; fx_state_call(c, e, 107, av, 1); }
     if (vs) fx_upload_constants(c, e, vs, 1, 1);
     if (pxs) fx_upload_constants(c, e, pxs, 0, 1);
     e->uploaded = e->generation;
@@ -1199,6 +1284,17 @@ static void fxe_begin_pass(CPU *c) {                            /* pass index */
     uint32_t i = (uint32_t)A1(c);
     if (!e || !e->m->ntechs || i >= (uint32_t)e->m->techs[e->current].npasses) { c->rax = 0x8876086Cu; return; }
     e->in_pass = 1; e->pass = (int)i;
+    if (getenv("HOST64_TRACE_FX")) {
+        static const void *seen_e[64]; static int n;
+        int k = 0;
+        while (k < n && seen_e[k] != (const void *)e) k++;
+        if (k == n && n < 64) {
+            seen_e[n++] = e;
+            const uint64_t *ra = (const uint64_t *)void_guest64_mapped(c->rsp, 8);      /* the guest function that called it */
+            fprintf(stderr, "[fx] BeginPass on effect %p: technique %s pass %u, %d parameters, first %s, called from %llx\n", (void *)e, e->m->techs[e->current].name, i,
+                    e->m->nparams, e->m->nparams ? e->m->params[0].name : "-", ra ? (unsigned long long)*ra : 0ull);
+        }
+    }
     c->rax = e->device ? fx_apply_pass(c, e, &e->m->techs[e->current].passes[i]) : DX_OK;
 }
 static void fxe_commit(CPU *c) {                                /* values set since the pass began */
@@ -1220,9 +1316,27 @@ static void fxe_get_device(CPU *c) {
     c->rax = DX_OK;
 }
 static void fxe_ok(CPU *c) { c->rax = DX_OK; }                  /* OnLostDevice, OnResetDevice, SetStateManager */
-static void fxe_get_state_manager(CPU *c) { uint64_t *pv = fx_out(A1(c)); if (pv) *pv = 0; c->rax = DX_OK; }
+static void fxe_set_state_manager(CPU *c) {
+    fx_effect *e = fxs(c);
+    if (e && e->manager != A1(c)) {                             /* the effect holds a reference to its manager, as D3DX does */
+        uint64_t old = e->manager;
+        e->manager = A1(c);
+        if (e->manager) tx_com(c, e->manager, 1, NULL, 0);      /* AddRef */
+        if (old) tx_com(c, old, 2, NULL, 0);                    /* Release */
+    }
+    if (getenv("HOST64_TRACE_FX")) fprintf(stderr, "[fx] SetStateManager(%llx)\n", (unsigned long long)A1(c));
+    c->rax = DX_OK;
+}
+static void fxe_get_state_manager(CPU *c) { fx_effect *e = fxs(c); uint64_t *pv = fx_out(A1(c)); if (pv) *pv = e ? e->manager : 0; c->rax = DX_OK; }
 static void fxe_begin_block(CPU *c) { c->rax = DX_OK; }
 static void fxe_end_block(CPU *c) { c->rax = 0; }
+static void fxe_trace_slot(const char *what, CPU *c) {
+    static int seen;
+    if (getenv("HOST64_TRACE_FX") && seen++ < 40) fprintf(stderr, "[fx] %s(%llx, %llx, %llx)\n", what, (unsigned long long)A1(c), (unsigned long long)A2(c), (unsigned long long)A3(c));
+}
+static void fxe_end_block_traced(CPU *c) { fxe_trace_slot("EndParameterBlock", c); c->rax = 0; }
+static void fxe_apply_block(CPU *c) { fxe_trace_slot("ApplyParameterBlock", c); c->rax = DX_OK; }
+static void fxe_set_raw_value(CPU *c) { fxe_trace_slot("SetRawValue", c); c->rax = DX_OK; }
 static void fxe_unhandled(CPU *c) {                             /* a slot the model does not answer yet, named by its sentinel */
     fprintf(stderr, "[fx] unhandled effect method (sentinel %llx)\n", (unsigned long long)void_dispatch64_import_target());
     c->rax = 0x80004001u;                                       /* E_NOTIMPL */
@@ -1244,8 +1358,8 @@ static const void_shim64_fn g_fx_effect_methods[FX_EFFECT_SLOTS] = {
     /* 50 */ fxe_set_string, fxe_get_string, fxe_set_texture, fxe_get_texture, fxe_get_shader, fxe_get_shader, fxe_set_array_range,
     /* 57 */ fxe_get_pool, fxe_set_technique, fxe_get_current_technique, fxe_validate_technique, fxe_find_next_valid, fxe_is_parameter_used,
     /* 63 */ fxe_begin, fxe_begin_pass, fxe_commit, fxe_end_pass, fxe_end, fxe_get_device,
-    /* 69 */ fxe_ok, fxe_ok, fxe_ok, fxe_get_state_manager, fxe_begin_block, fxe_end_block, fxe_ok, fxe_ok,
-    /* 77 */ fxe_unhandled, fxe_ok,
+    /* 69 */ fxe_ok, fxe_ok, fxe_set_state_manager, fxe_get_state_manager, fxe_begin_block, fxe_end_block_traced, fxe_apply_block, fxe_ok,
+    /* 77 */ fxe_unhandled, fxe_set_raw_value,
 };
 /* 3 + 76 = 79 slots: the last is SetRawValue (78). */
 
@@ -1357,6 +1471,7 @@ static void fx_scan_includes(CPU *c, fx_model *m, uint64_t inc, const char *text
 
 static void fx_trace_model(const fx_model *m) {
     fprintf(stderr, "[fx] effect: %d parameters, %d techniques, %d functions, %d macros, %d includes\n", m->nparams, m->ntechs, m->nfuncs, m->nmacros, m->nincludes);
+    if (m->nparams <= 3 && m->source) fprintf(stderr, "[fx] small effect source:\n%.2400s\n[fx] end of source\n", m->source);
     for (int i = 0; i < m->nparams; i++) fprintf(stderr, "[fx]   param %s class %d type %d %dx%d[%d] sem '%s'\n", m->params[i].name, m->params[i].cls, m->params[i].type, m->params[i].rows, m->params[i].cols, m->params[i].elems, m->params[i].semantic);
     for (int i = 0; i < m->ntechs; i++) {
         fprintf(stderr, "[fx]   technique %s, %d passes\n", m->techs[i].name, m->techs[i].npasses);

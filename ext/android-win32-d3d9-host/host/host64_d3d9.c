@@ -168,6 +168,7 @@ static void destroy_obj(d3d_obj *o) {
  * =frame:N: every call of the device and its objects during the N-th frame (counted in Presents). */
 static int g_d3d_trace = -1;
 static unsigned g_d3d_frame_at, g_d3d_frames_seen;
+static uint64_t g_last_vb_lock; static unsigned g_last_vb_size;
 static int d3d_traced(unsigned kind, unsigned slot) {
     if (g_d3d_trace < 0) {
         const char *v = getenv("HOST64_TRACE_D3D");
@@ -178,6 +179,52 @@ static int d3d_traced(unsigned kind, unsigned slot) {
     if (kind == KIND_DEVICE) return slot == 14 || slot == 16 || slot == 17 || slot == 18 || slot == 28 || slot == 29 || slot == 34 ||
                                     (slot >= 37 && slot <= 40);
     return kind == 9 && slot <= 2;                              /* IDirect3DSurface9 reference counting */
+}
+
+/* The native side lists the modes of the one surface it has (the phone's native size). Windows lists every mode the
+ * display supports, and a game that was configured for a smaller fullscreen size (1280x720, say) refuses to start when
+ * its size is not in the list. So the list gets the usual sizes up to the native one, at 60 Hz, after the native modes;
+ * the swap chain scales a smaller back buffer to the surface. */
+static const struct { uint32_t w, h; } k_extra_modes[] = {
+    { 640, 480 }, { 800, 600 }, { 960, 540 }, { 1024, 576 }, { 1024, 768 }, { 1280, 720 }, { 1280, 768 }, { 1280, 800 },
+    { 1280, 960 }, { 1280, 1024 }, { 1360, 768 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 }, { 1680, 1050 }, { 1920, 1080 },
+};
+#define MAX_NATIVE_MODES 64
+/* Handles IDirect3D9::GetAdapterModeCount (slot 6) and EnumAdapterModes (slot 7); returns 0 to leave the call to the
+ * native side (no modes for the format, or an index that belongs to a native mode). */
+static int adapter_modes(unsigned kind, d3d_obj *o, unsigned slot, const uint64_t *a, uint64_t *r) {
+    uint64_t count_args[2] = { a[0], a[1] };
+    uint32_t n = (uint32_t)void_dxvk64_native_call(kind, o->native, 6, count_args);
+    if (!n || n > MAX_NATIVE_MODES) return 0;
+    uint64_t scratch = void_heap64_alloc(16, 1);
+    uint32_t (*nat)[2] = NULL, maxw = 0, maxh = 0;
+    uint32_t seen[MAX_NATIVE_MODES][2];
+    nat = seen;
+    if (!scratch) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t ea[4] = { a[0], a[1], i, scratch };
+        const uint32_t *m = (const uint32_t *)void_guest64_mapped(scratch, 16);
+        if (void_dxvk64_native_call(kind, o->native, 7, ea) != 0 || !m) { void_heap64_free(scratch); return 0; }
+        nat[i][0] = m[0]; nat[i][1] = m[1];
+        if (m[0] > maxw) maxw = m[0];
+        if (m[1] > maxh) maxh = m[1];
+    }
+    void_heap64_free(scratch);
+    uint32_t extra_w[sizeof k_extra_modes / sizeof *k_extra_modes], extra_h[sizeof k_extra_modes / sizeof *k_extra_modes], nextra = 0;
+    for (size_t k = 0; k < sizeof k_extra_modes / sizeof *k_extra_modes; k++) {
+        uint32_t w = k_extra_modes[k].w, h = k_extra_modes[k].h;
+        int present = 0;
+        for (uint32_t i = 0; i < n; i++) if (nat[i][0] == w && nat[i][1] == h) present = 1;
+        if (!present && w <= maxw && h <= maxh) { extra_w[nextra] = w; extra_h[nextra] = h; nextra++; }
+    }
+    if (slot == 6) { *r = n + nextra; return 1; }
+    uint32_t idx = (uint32_t)a[2];
+    if (idx < n) return 0;
+    uint32_t *out = (uint32_t *)void_guest64_mapped(a[3], 16);
+    if (idx - n >= nextra || !out) { *r = 0x8876086Cu; return 1; }                   /* D3DERR_INVALIDCALL */
+    out[0] = extra_w[idx - n]; out[1] = extra_h[idx - n]; out[2] = 60; out[3] = (uint32_t)a[1];
+    *r = 0;
+    return 1;
 }
 
 static void com_thunk(CPU *c) {
@@ -229,12 +276,32 @@ static void com_thunk(CPU *c) {
             draws = clears = textures = locks = 0;
         }
     }
-    if (g_d3d_trace == 3 && g_d3d_frames_seen == g_d3d_frame_at)
-        fprintf(stderr, "[d3d9] %s slot %u (%llx %llx %llx %llx) on %llx\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)a[0],
-                (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)o->guest);
+    const int frame_traced = g_d3d_trace == 3 && g_d3d_frames_seen == g_d3d_frame_at;
+    if (frame_traced) {
+        const uint64_t *ra = (const uint64_t *)void_guest64_mapped(c->rsp, 8);       /* the guest caller, for finding it in the lift */
+        fprintf(stderr, "[d3d9] %s slot %u (%llx %llx %llx %llx) on %llx from %llx\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)a[0],
+                (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)o->guest, ra ? (unsigned long long)*ra : 0ull);
+    }
     if (g_d3d_trace == 3 && kind == KIND_DEVICE && slot == 17) g_d3d_frames_seen++;
     if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9] %s slot %u (%llx %llx %llx)\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
+    if ((slot == 6 || slot == 7) && !strcmp(dxvk64_interfaces[kind].name, "IDirect3D9") && adapter_modes(kind, o, slot, a, &r)) {
+        c->rax = (uint32_t)r;
+        return;
+    }
+    if (frame_traced && kind == KIND_DEVICE && (slot == 94 || slot == 109)) {          /* shader constants: register, pointer, count */
+        const float *f = (const float *)void_guest64_mapped(a[1], 16);
+        for (unsigned i = 0; f && i < (unsigned)a[2] && i < 8; i++) fprintf(stderr, "[d3d9]   c%u = %g %g %g %g\n", (unsigned)a[0] + i, f[i*4], f[i*4+1], f[i*4+2], f[i*4+3]);
+    }
+    if (frame_traced && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9") && slot == 12) {
+        const float *f = g_last_vb_lock && g_last_vb_size ? (const float *)void_guest64_mapped(g_last_vb_lock, g_last_vb_size < 112 ? g_last_vb_size : 112) : NULL;
+        for (unsigned i = 0; f && i < 28 && i < g_last_vb_size / 4; i++) fprintf(stderr, "%s%g", i ? " " : "[d3d9]   vb ", f[i]);
+        fprintf(stderr, "\n");
+    }
     r = void_dxvk64_native_call(kind, o->native, slot, a);
+    if (!strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9") && slot == 11 && !r) {
+        const uint64_t *pp = (const uint64_t *)void_guest64_mapped(a[2], 8); g_last_vb_lock = pp ? *pp : 0; g_last_vb_size = (unsigned)a[1];   /* Lock(offset, size, ppbData, flags) */
+    }
+    if (frame_traced) fprintf(stderr, "[d3d9]   slot %u -> %x\n", slot, (unsigned)r);
     if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9]   -> %x\n", (unsigned)r);
     if (kind == KIND_DEVICE && slot == SLOT_GETNPATCH) { c->xmm[0].u64[0] = r & 0xFFFFFFFFull; c->xmm[0].u64[1] = 0; }
     else c->rax = (uint32_t)r;

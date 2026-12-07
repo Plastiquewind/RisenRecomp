@@ -207,6 +207,12 @@ static void on_fault(int sig, siginfo_t *info, void *ctx) {
     else
         snprintf(line, sizeof line, "[fault] signal %d code %d on a thread without a guest CPU, address %llx", sig, info->si_code, (unsigned long long)fa);
     host64_log("%s", line);
+    if (t && t->cpu) {                                          /* what the guest was doing: its registers and the words on top of its stack */
+        const uint64_t *sp = (const uint64_t *)(uintptr_t)((uint64_t)(uintptr_t)recomp_guest_base + t->cpu->rsp);
+        host64_log("[fault] rcx %llx rdx %llx r8 %llx rdi %llx rbx %llx", (unsigned long long)t->cpu->rcx, (unsigned long long)t->cpu->rdx,
+                   (unsigned long long)t->cpu->r8, (unsigned long long)t->cpu->rdi, (unsigned long long)t->cpu->rbx);
+        for (int i = 0; i < 16; i++) host64_log("[fault] stack+%d = %llx", i * 8, (unsigned long long)sp[i]);
+    }
     signal(sig, SIG_DFL);
 }
 static void install_fault_handler(void) {
@@ -227,6 +233,14 @@ static void *heartbeat(void *unused) {
         unsigned long long now = n_imports;
         host64_log("[host] %llu imports (+%llu in 10 s)", now, now - last);
         last = now;
+        if (getenv("HOST64_HIST")) {                       /* the newest guest call targets: where the guest is spending its time */
+            uint64_t h[64];
+            int n = void_dispatch64_history(h, 64);
+            char line[64 * 12 + 32];
+            int len = snprintf(line, sizeof line, "[hist]");
+            for (int i = 0; i < n && len < (int)sizeof line - 14; i++) len += snprintf(line + len, sizeof line - (size_t)len, " %llx", (unsigned long long)h[i]);
+            host64_log("%s", line);
+        }
     }
     return NULL;
 }
