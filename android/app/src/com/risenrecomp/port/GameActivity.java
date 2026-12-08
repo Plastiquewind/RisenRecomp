@@ -37,6 +37,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native void nativeKey(int vk, boolean down);
     static native boolean nativeGamepad(boolean present, int buttons, int leftTrigger, int rightTrigger,
                                         int leftX, int leftY, int rightX, int rightY);
+    static native void nativePointer(float x, float y, int buttons);
     static native long nativeFrameTimes(int[] intervalsUs);
     static native String nativeGpuStrings();
 
@@ -162,6 +163,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onResume() { super.onResume(); nativePause(false); if (fpsOverlay != null) fpsOverlay.start(); }
     @Override protected void onPause() { if (fpsOverlay != null) fpsOverlay.stop(); nativePause(true); super.onPause(); }
     @Override protected void onDestroy() { handler.removeCallbacks(progress); super.onDestroy(); }
+
+    /** One finger is the mouse: it moves the pointer, and touching holds the left button (the game's menus in keyboard
+     *  mode are clicked). Positions go as fractions of the surface; the host scales them to the game's window. */
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int w = root.getWidth(), h = root.getHeight();
+        if (!started || w <= 0 || h <= 0) return super.dispatchTouchEvent(event);
+        int action = event.getActionMasked();
+        boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE;
+        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP
+            && action != MotionEvent.ACTION_CANCEL) return true;
+        float x = event.getX() / w, y = event.getY() / h;
+        if (action == MotionEvent.ACTION_DOWN) nativePointer(x, y, 0);   /* the pointer arrives before the button */
+        nativePointer(x, y, down ? 1 : 0);
+        return true;
+    }
 
     /** Keyboard keys go to the game as Windows virtual-key codes; extend the map (and add gamepad handling through
      *  nativeGamepad) as the game needs. */
