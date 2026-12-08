@@ -85,7 +85,9 @@ def main():
     if unknown:
         parser.error(f"--opt-module: no such module {', '.join(sorted(unknown))}")
     for ident, folder in modules:
-        flags = common + ["-w", "-I" + str(folder)]
+        # RECOMP64_SITE_CACHE: each indirect call site keeps the lifted body it reached last (cpu64.h); the host's
+        # HOST64_SITE_CACHE=0 turns the caches off at run time.
+        flags = common + ["-w", "-DRECOMP64_SITE_CACHE", "-I" + str(folder)]
         if ident in module_opt:
             flags = [f"-O{module_opt[ident]}" if f.startswith("-O") else f for f in flags]
         renames = [f"-Drecomp_dispatch_table={ident}_dispatch_table", f"-Drecomp_dispatch_count={ident}_dispatch_count",
