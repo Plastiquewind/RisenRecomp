@@ -2,13 +2,15 @@
 per pixel), per frame. usage: python passes.py trace.txt [seconds to skip at the start]"""
 import sys
 import re, sys, collections
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import port
 
 ROOT = port.GAME   # the game repository (tools/port.py)
 
-line_re = re.compile(r'^(\d{16})\s+[+-]\d+: (start|end)_(\w+)(?::\s*(.*))?$')
+# Turnip prints "start_render_pass key=value, ..."; older builds put a colon after the name.
+line_re = re.compile(r'^(\d{16})\s+[+-]\d+: (start|end)_(\w+)(?::\s*|\s+)?(.*)$')
 passes, cur = [], None
 for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
     m = line_re.match(line)
@@ -22,6 +24,7 @@ for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
                    'depth': kv.get('hasDepth'), 'cpp': kv.get('storeCPP'), 'load': kv.get('loadCPP'), 'draws': 0}
         elif cur:
             cur['t1'] = ns; cur['draws'] = int(kv.get('drawCount', 0) or 0)
+            cur['tiled'] = 'gmem' if kv.get('tiledRender') == 'true' else 'sysmem'
             passes.append(cur); cur = None
 skip = float(sys.argv[2]) if len(sys.argv) > 2 else 0
 t_first = passes[0]['t0']
@@ -31,10 +34,10 @@ busy = sum(p['t1'] - p['t0'] for p in passes) / 1e9
 # frames: count the 1280x720 single-attachment passes that store 4 bytes (the swapchain-sized final pass)
 by = collections.defaultdict(lambda: [0, 0, 0])
 for p in passes:
-    k = (p['w'], p['h'], p['att'], p['depth'], p['cpp'], p['load'])
+    k = (p['w'], p['h'], p['att'], p['depth'], p['cpp'], p['load'], p.get('tiled', '?'))
     by[k][0] += 1; by[k][1] += p['t1'] - p['t0']; by[k][2] += p['draws']
 print(f"{len(passes)} passes over {span:.1f} s; render-pass GPU time {busy:.2f} s ({100*busy/span:.0f}% of wall)")
-print(f"{'w x h':>11} att depth cpp load  count  ms/s   share  avg_us  draws/pass")
+print(f"{'w x h':>11} att depth cpp load   mode  count  ms/s   share  avg_us  draws/pass")
 for k, (n, t, d) in sorted(by.items(), key=lambda kv: -kv[1][1])[:18]:
-    w, h, att, depth, cpp, load = k
-    print(f"{w:>5}x{h:<5} {att:>3} {depth:>5} {cpp:>3} {load:>4} {n:>6} {t/1e6/span:6.2f} {100*t/1e9/busy:6.1f}% {t/n/1e3:7.1f} {d/n:8.1f}")
+    w, h, att, depth, cpp, load, mode = k
+    print(f"{w:>5}x{h:<5} {att:>3} {depth:>5} {cpp:>3} {load:>4} {mode:>6} {n:>6} {t/1e6/span:6.2f} {100*t/1e9/busy:6.1f}% {t/n/1e3:7.1f} {d/n:8.1f}")
