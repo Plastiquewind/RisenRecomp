@@ -39,6 +39,7 @@ typedef struct d3d_obj {
     uint64_t guest;
     uint32_t index;
     int refs;                      /* guest references; each one owns one native reference */
+    int event_query, helper;       /* a D3DQUERYTYPE_EVENT query, and the event_lag helper its last Issue started */
     struct d3d_obj *next;          /* bucket chain, by (native, kind) */
 } d3d_obj;
 
@@ -471,6 +472,8 @@ static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
 
 static void knobs_tick(void) {
     static uint64_t checked;
+    static unsigned calls;
+    if (++calls & 1023u) return;                                  /* the clock costs more than most Direct3D calls */
     uint64_t now = void_host64_now_ns();
     if (now - checked < 1000000000ull) return;
     double secs = checked ? (double)(now - checked) / 1e9 : 1.0;
@@ -526,6 +529,65 @@ static void knobs_after(unsigned kind, unsigned slot, const uint64_t *a, uint64_
     if ((uint32_t)*r == 1) g_kst.pending++;
     else if (*r == 0 && v) { if (*v) g_kst.nonzero++; else g_kst.zero++; }
     if (knob("queries-visible") && v && ((uint32_t)*r == 1 || (*r == 0 && !*v))) { *v = 0x10000; *r = 0; g_kst.forced++; }
+}
+
+/* Event queries a frame behind. An engine that issues an event query at the start of a frame and spins on GetData
+ * until it is done waits for the GPU to finish everything before it: the game thread and the GPU take turns instead
+ * of overlapping (a 64-bit game spent a quarter of its game thread polling, with the GPU at 86%). Windows drivers
+ * queue frames ahead, and so does this: each Issue(END) of an event query also issues one of two helper event
+ * queries, and while the game's query is pending, GetData answers done once the helper issued at the previous event
+ * Issue is done. The CPU runs at most one event ahead; DXVK's frame latency limit still applies. HOST64_EVENT_LAG=0
+ * turns it off. */
+static int g_query_kind = -2;
+static int query_kind_of(void) {
+    if (g_query_kind == -2) {
+        g_query_kind = -1;
+        for (unsigned k = 0; k < NKINDS; k++) if (!strcmp(dxvk64_interfaces[k].name, "IDirect3DQuery9")) g_query_kind = (int)k;
+    }
+    return g_query_kind;
+}
+static int g_event_lag = -1;
+static void *g_event_helper[2];
+static int g_event_helper_issued[2], g_event_next;
+static int event_lag_on(void) {
+    if (g_event_lag < 0) { const char *v = getenv("HOST64_EVENT_LAG"); g_event_lag = !(v && *v == '0'); }
+    return g_event_lag;
+}
+/* After a successful CreateQuery(type, ppQuery): mark event queries and make the helpers once. */
+static void event_lag_created(void *device, const uint64_t *a) {
+    if ((uint32_t)a[0] != 8u || !event_lag_on()) return;                    /* D3DQUERYTYPE_EVENT */
+    const uint64_t *pq = (const uint64_t *)void_guest64_mapped(a[1], 8);
+    d3d_obj *q = pq && *pq ? find_obj(*pq) : NULL;
+    if (!q) return;
+    q->event_query = 1; q->helper = -1;
+    for (int i = 0; i < 2; i++) {
+        if (g_event_helper[i]) continue;
+        uint64_t scratch = void_heap64_alloc(16, 1);
+        uint64_t *out = scratch ? (uint64_t *)void_guest64_mapped(scratch, 8) : NULL;
+        if (!out) return;
+        *out = 0;
+        uint64_t ca[2] = { 8, scratch };
+        d3d_obj *h = void_dxvk64_native_call(KIND_DEVICE, device, 118, ca) == 0 && *out ? find_obj(*out) : NULL;
+        if (h) { g_event_helper[i] = h->native; void_dxvk64_native_addref(h->native); }
+        void_heap64_free(scratch);
+    }
+}
+static void event_lag_issued(d3d_obj *q, const uint64_t *a) {
+    if (!((uint32_t)a[0] & 1u) || !g_event_helper[0] || !g_event_helper[1]) return;   /* D3DISSUE_END */
+    int i = g_event_next; g_event_next ^= 1;
+    uint64_t ia[1] = { 1 };
+    if (void_dxvk64_native_call((unsigned)query_kind_of(), g_event_helper[i], 6, ia) == 0) { g_event_helper_issued[i] = 1; q->helper = i; }
+}
+/* GetData(pData, size, flags) said S_FALSE: done after all if the previous event Issue's helper is done. */
+static void event_lag_poll(d3d_obj *q, const uint64_t *a, uint64_t *r) {
+    if ((uint32_t)*r != 1u || q->helper < 0) return;
+    int prev = q->helper ^ 1;
+    if (!g_event_helper_issued[prev]) return;
+    uint64_t ga[3] = { 0, 0, 1 };                                            /* D3DGETDATA_FLUSH */
+    if (void_dxvk64_native_call((unsigned)query_kind_of(), g_event_helper[prev], 7, ga) != 0) return;
+    uint32_t *v = a[0] && (uint32_t)a[1] >= 4 ? (uint32_t *)void_guest64_mapped(a[0], 4) : NULL;
+    if (v) *v = 1;                                                           /* BOOL TRUE */
+    *r = 0;
 }
 
 static void com_thunk(CPU *c) {
@@ -610,7 +672,7 @@ static void com_thunk(CPU *c) {
         const float *f = (const float *)void_guest64_mapped(a[1], 16);
         for (unsigned i = 0; f && i < (unsigned)a[2] && i < 32; i++) fprintf(stderr, "[d3d9]   c%u = %g %g %g %g\n", (unsigned)a[0] + i, f[i*4], f[i*4+1], f[i*4+2], f[i*4+3]);
     }
-    if (frame_traced && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9") && slot == 12) {
+    if (frame_traced && slot == 12 && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9")) {
         const float *f = g_last_vb_lock && g_last_vb_size ? (const float *)void_guest64_mapped(g_last_vb_lock, g_last_vb_size < 112 ? g_last_vb_size : 112) : NULL;
         for (unsigned i = 0; f && i < 28 && i < g_last_vb_size / 4; i++) fprintf(stderr, "%s%g", i ? " " : "[d3d9]   vb ", f[i]);
         fprintf(stderr, "\n");
@@ -621,8 +683,13 @@ static void com_thunk(CPU *c) {
     if (g_knobs && knobs_drop(kind, slot)) r = 0;
     else r = void_dxvk64_native_call(kind, o->native, slot, a);
     if (g_knobs) knobs_after(kind, slot, a, &r);
+    if (kind == KIND_DEVICE && slot == 118 && r == 0) event_lag_created(o->native, a);
+    else if (o->event_query && (int)kind == query_kind_of()) {
+        if (slot == 6 && r == 0) event_lag_issued(o, a);
+        else if (slot == 7) event_lag_poll(o, a, &r);
+    }
     if (g_knobs && slot == 11 && r == 0 && buf_kind(kind)) buf_locked(o, a);
-    if (!strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9") && slot == 11 && !r) {
+    if (slot == 11 && !r && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9")) {
         const uint64_t *pp = (const uint64_t *)void_guest64_mapped(a[2], 8); g_last_vb_lock = pp ? *pp : 0; g_last_vb_size = (unsigned)a[1];   /* Lock(offset, size, ppbData, flags) */
     }
     if (frame_traced) fprintf(stderr, "[d3d9]   slot %u -> %x\n", slot, (unsigned)r);
