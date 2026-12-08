@@ -227,6 +227,307 @@ static int adapter_modes(unsigned kind, d3d_obj *o, unsigned slot, const uint64_
     return 1;
 }
 
+/* HOST64_D3D_KNOBS=<file>: words re-read once a second while the game runs.
+ *   stats            one line a second: draws, instanced stream settings, occlusion query issues and results
+ *   queries-visible  every query answers S_OK with a non-zero count, so nothing is culled by occlusion
+ * For telling a culling problem from a drawing one without restarting the game. */
+static int g_knobs = -1;
+static char g_knob_words[512];
+static struct { uint64_t draws, freq, issues, zero, nonzero, pending, forced; } g_kst;
+static int knob(const char *word) { return strstr(g_knob_words, word) != NULL; }
+/* knob "decls": draws per vertex format, each format read back from the native declaration (GetDeclaration). */
+#define KNOB_DECLS 256
+static struct { void *native; char sig[400]; uint64_t draws, instanced; } g_decl[KNOB_DECLS];
+static int g_ndecl, g_cur_decl = -1;
+static uint32_t g_stream0_freq = 1;
+static void decl_signature(void *native, unsigned kind, char *out, size_t cap) {
+    static const char *types[] = { "F1", "F2", "F3", "F4", "COLOR", "UBYTE4", "SHORT2", "SHORT4", "UBYTE4N", "SHORT2N",
+                                   "SHORT4N", "USHORT2N", "USHORT4N", "UDEC3", "DEC3N", "HALF2", "HALF4", "UNUSED" };
+    static const char *usages[] = { "POS", "BLENDW", "BLENDI", "NORMAL", "PSIZE", "TEX", "TANGENT", "BINORMAL", "TESSF",
+                                    "POST", "COLOR", "FOG", "DEPTH", "SAMPLE" };
+    uint64_t buf = void_heap64_alloc(65 * 8 + 8, 1);
+    out[0] = 0;
+    if (!buf) return;
+    uint32_t *count = (uint32_t *)void_guest64_mapped(buf + 65 * 8, 4);
+    *count = 65;
+    uint64_t args[2] = { buf, buf + 65 * 8 };
+    if (void_dxvk64_native_call(kind, native, 4, args) == 0) {
+        const uint8_t *e = (const uint8_t *)void_guest64_mapped(buf, 65 * 8);
+        size_t n = 0;
+        for (uint32_t i = 0; i < *count && i < 65; i++, e += 8) {
+            uint16_t stream; memcpy(&stream, e, 2);
+            if (stream == 0xFF) break;
+            uint8_t type = e[4], usage = e[6], index = e[7];
+            n += (size_t)snprintf(out + n, n < cap ? cap - n : 0, "%s%u:%s:%s%u", n ? " " : "", stream,
+                                  type < 18 ? types[type] : "?", usage < 14 ? usages[usage] : "?", index);
+            if (n >= cap) break;
+        }
+    }
+    void_heap64_free(buf);
+}
+static void decls_set(uint64_t guest) {
+    d3d_obj *d = guest ? find_obj(guest) : NULL;
+    g_cur_decl = -1;
+    if (!d) return;
+    for (int i = 0; i < g_ndecl; i++) if (g_decl[i].native == d->native) { g_cur_decl = i; return; }
+    if (g_ndecl >= KNOB_DECLS) return;
+    g_decl[g_ndecl].native = d->native;
+    decl_signature(d->native, d->kind, g_decl[g_ndecl].sig, sizeof g_decl[g_ndecl].sig);
+    g_cur_decl = g_ndecl++;
+}
+static void decls_report(double secs) {
+    for (int i = 0; i < g_ndecl; i++) {
+        if (g_decl[i].draws)
+            fprintf(stderr, "[d3d9] decl %d: %.0f draws/s (%.0f instanced): %s\n", i, g_decl[i].draws / secs,
+                    g_decl[i].instanced / secs, g_decl[i].sig);
+        g_decl[i].draws = g_decl[i].instanced = 0;
+    }
+}
+
+/* knob "skip N M ...": draws with those vertex formats (the numbers decls reports) are dropped. "only N M ..." drops
+ * every other draw that has a declaration. Needs "decls" too. */
+static int knob_list_has(const char *word, int n) {
+    const char *p = strstr(g_knob_words, word);
+    if (!p) return 0;
+    p += strlen(word);
+    while (*p == ' ') {
+        char *end;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        if (v == n) return 1;
+        p = end;
+    }
+    return 0;
+}
+static int knobs_drop(unsigned kind, unsigned slot) {
+    if (kind != KIND_DEVICE || (slot != 81 && slot != 82) || g_cur_decl < 0) return 0;
+    if (knob("skip ") && knob_list_has("skip", g_cur_decl)) return 1;
+    if (knob("only ") && !knob_list_has("only", g_cur_decl)) return 1;
+    return 0;
+}
+
+/* knob "magenta" (with "force N M ..."): those draws run a pixel shader that writes opaque magenta, and the game's own
+ * pixel shader comes back after each one. Magenta where a surface should be: its vertices land and the game's pixel
+ * shader is what hides it. Nothing: the vertex stage (or the depth or stencil test) loses it. */
+static uint64_t g_cur_ps, g_magenta_ps;
+static void *g_magenta_device;
+static void knobs_magenta(void *device) {
+    if (!g_magenta_ps) {
+        static const uint32_t code[] = { 0xFFFF0300u, 0x05000051u, 0xA00F0000u, 0x3F800000u, 0, 0x3F800000u, 0x3F800000u,
+                                         0x02000001u, 0x800F0800u, 0xA0E40000u, 0x0000FFFFu };
+        uint64_t buf = void_heap64_alloc(sizeof code + 8, 1);
+        uint8_t *m = buf ? (uint8_t *)void_guest64_mapped(buf, sizeof code + 8) : NULL;
+        if (!m) return;
+        memcpy(m, code, sizeof code);
+        uint64_t av[2] = { buf, buf + sizeof code };
+        if (void_dxvk64_native_call(KIND_DEVICE, device, 106, av) == 0) memcpy(&g_magenta_ps, m + sizeof code, 8);
+        fprintf(stderr, "[d3d9] magenta pixel shader 0x%llx\n", (unsigned long long)g_magenta_ps);
+        if (!g_magenta_ps) return;
+    }
+    uint64_t av[1] = { g_magenta_ps };
+    void_dxvk64_native_call(KIND_DEVICE, device, 107, av);
+    g_magenta_device = device;
+}
+
+/* knob "vbdump" (with "force N M ..."): the first draws of each listed vertex format after the word appears print
+ * their arguments, the first indices, and those vertices' positions with the clip coordinates c0-c3 make of them:
+ * for telling bad mesh data from a bad transform. */
+static float g_vs_c0[16];
+static int g_vbdumped[KNOB_DECLS];
+static void *obj_native(uint64_t guest, unsigned *kind) {
+    d3d_obj *o = guest ? find_obj(guest) : NULL;
+    if (o && kind) *kind = o->kind;
+    return o ? o->native : NULL;
+}
+/* What the game wrote into each vertex and index buffer: per buffer, the locks, the bytes of the last unlocked range
+ * and how many of them were non-zero. The native side keeps a write-only buffer's contents out of reach, so this is
+ * the reliable view of the data. */
+#define BUF_STATS 65536u
+static struct { uint64_t guest, lock_ptr; uint32_t lock_off, lock_len, locks, flags, last_len, last_nonzero; } g_buf[BUF_STATS];
+static int g_vb_kind = -2, g_ib_kind = -2;
+static unsigned buf_slot(uint64_t guest) {
+    unsigned h = (unsigned)((guest >> 4) * 2654435761u) & (BUF_STATS - 1);
+    for (unsigned n = 0; n < BUF_STATS; n++, h = (h + 1) & (BUF_STATS - 1))
+        if (g_buf[h].guest == guest || !g_buf[h].guest) { g_buf[h].guest = guest; return h; }
+    return 0;
+}
+static int buf_kind(unsigned kind) {
+    if (g_vb_kind == -2) {
+        g_vb_kind = g_ib_kind = -1;
+        for (unsigned k = 0; k < NKINDS; k++) {
+            if (!strcmp(dxvk64_interfaces[k].name, "IDirect3DVertexBuffer9")) g_vb_kind = (int)k;
+            if (!strcmp(dxvk64_interfaces[k].name, "IDirect3DIndexBuffer9")) g_ib_kind = (int)k;
+        }
+    }
+    return (int)kind == g_vb_kind || (int)kind == g_ib_kind;
+}
+/* Lock(offset, size, ppbData, flags) went through: remember the guest copy. */
+static void buf_locked(d3d_obj *o, const uint64_t *a) {
+    unsigned h = buf_slot(o->guest);
+    const uint64_t *pp = (const uint64_t *)void_guest64_mapped(a[2], 8);
+    g_buf[h].lock_ptr = pp ? *pp : 0; g_buf[h].lock_off = (uint32_t)a[0]; g_buf[h].lock_len = (uint32_t)a[1];
+    g_buf[h].flags = (uint32_t)a[3]; g_buf[h].locks++;
+    if (!g_buf[h].lock_len) {                                     /* the whole buffer from offset: GetDesc (slot 13) .Size */
+        uint64_t scratch = void_heap64_alloc(32, 1);
+        const uint32_t *d = scratch ? (const uint32_t *)void_guest64_mapped(scratch, 24) : NULL;
+        uint64_t ga[1] = { scratch };
+        if (d && void_dxvk64_native_call(o->kind, o->native, 13, ga) == 0) g_buf[h].lock_len = d[4] - g_buf[h].lock_off;
+        if (scratch) void_heap64_free(scratch);
+    }
+}
+/* Unlock, before the guest copy goes back and is freed. */
+static void buf_unlocking(d3d_obj *o) {
+    unsigned h = buf_slot(o->guest);
+    const uint8_t *b = g_buf[h].lock_ptr && g_buf[h].lock_len ? (const uint8_t *)void_guest64_mapped(g_buf[h].lock_ptr, g_buf[h].lock_len) : NULL;
+    uint32_t nz = 0;
+    for (uint32_t i = 0; b && i < g_buf[h].lock_len; i++) nz += b[i] != 0;
+    g_buf[h].last_len = g_buf[h].lock_len; g_buf[h].last_nonzero = nz;
+}
+static void buf_report(const char *what, uint64_t guest) {
+    if (!guest) return;
+    unsigned h = buf_slot(guest);
+    d3d_obj *o = find_obj(guest);
+    uint32_t desc[6] = { 0 };
+    uint64_t scratch = o ? void_heap64_alloc(32, 1) : 0;
+    const uint32_t *d = scratch ? (const uint32_t *)void_guest64_mapped(scratch, 24) : NULL;
+    uint64_t ga[1] = { scratch };
+    if (d && void_dxvk64_native_call(o->kind, o->native, 13, ga) == 0) memcpy(desc, d, 24);
+    if (scratch) void_heap64_free(scratch);
+    fprintf(stderr, "[d3d9]   %s %llx: format %u usage %x pool %u size %u; %u locks, last at %u len %u flags %x, %u of %u bytes non-zero\n",
+            what, (unsigned long long)guest, desc[0], desc[2], desc[3], desc[4], g_buf[h].locks, g_buf[h].lock_off,
+            g_buf[h].lock_len, g_buf[h].flags, g_buf[h].last_nonzero, g_buf[h].last_len);
+}
+
+static void knobs_vbdump(void *device, unsigned slot, const uint64_t *a) {
+    if (g_vbdumped[g_cur_decl] >= 3) return;
+    g_vbdumped[g_cur_decl]++;
+    uint64_t scratch = void_heap64_alloc(256, 1);
+    uint64_t *m = scratch ? (uint64_t *)void_guest64_mapped(scratch, 256) : NULL;
+    if (!m) return;
+    memset(m, 0, 256);
+    uint64_t sa[4] = { 0, scratch, scratch + 8, scratch + 16 };             /* GetStreamSource(0, &vb, &offset, &stride) */
+    void_dxvk64_native_call(KIND_DEVICE, device, 101, sa);
+    uint64_t vb = m[0]; uint32_t voff = (uint32_t)m[1], stride = (uint32_t)m[2];
+    uint64_t ia[1] = { scratch + 24 };                                       /* GetIndices(&ib) */
+    if (slot == 82) void_dxvk64_native_call(KIND_DEVICE, device, 105, ia);
+    uint64_t ib = m[3];
+    unsigned vk = 0, ik = 0;
+    void *vn = obj_native(vb, &vk), *in = obj_native(ib, &ik);
+    fprintf(stderr, "[d3d9] vbdump decl %d slot %u args %llu %llu %llu %llu %llu %llu vb %llx off %u stride %u ib %llx\n", g_cur_decl, slot,
+            (unsigned long long)(uint32_t)a[0], (unsigned long long)(int32_t)a[1], (unsigned long long)(uint32_t)a[2], (unsigned long long)(uint32_t)a[3],
+            (unsigned long long)(uint32_t)a[4], (unsigned long long)(uint32_t)a[5], (unsigned long long)vb, voff, stride, (unsigned long long)ib);
+    buf_report("vb", vb);
+    if (slot == 82) buf_report("ib", ib);
+    uint32_t idx[6] = { 0, 1, 2, 3, 4, 5 };
+    uint64_t vbase = (uint64_t)(int64_t)(int32_t)a[1];                     /* BaseVertexIndex, or StartVertex */
+    if (slot == 82 && in) {
+        uint64_t da[1] = { scratch + 64 };                                   /* IDirect3DIndexBuffer9::GetDesc (slot 13) */
+        void_dxvk64_native_call(ik, in, 13, da);
+        const uint32_t *d = (const uint32_t *)(m + 8);
+        int wide = d[0] == 102;                                              /* D3DFMT_INDEX32 */
+        uint64_t la[4] = { 0, 0, scratch + 32, 0x10 };                       /* Lock(0, 0, &p, READONLY) */
+        if (void_dxvk64_native_call(ik, in, 11, la) == 0 && m[4]) {
+            uint64_t at = m[4] + (uint64_t)(uint32_t)a[4] * (wide ? 4 : 2);
+            const uint8_t *ip = (const uint8_t *)void_guest64_mapped(at, 24);
+            for (int k = 0; ip && k < 6; k++) idx[k] = wide ? ((const uint32_t *)ip)[k] : ((const uint16_t *)ip)[k];
+            uint64_t ua[1] = { 0 };
+            void_dxvk64_native_call(ik, in, 12, ua);                         /* Unlock */
+        }
+        fprintf(stderr, "[d3d9]   ib format %u size %u indices %u %u %u %u %u %u\n", d[0], d[4], idx[0], idx[1], idx[2], idx[3], idx[4], idx[5]);
+    }
+    if (vn && stride) {
+        uint64_t la[4] = { 0, 0, scratch + 40, 0x10 };
+        if (void_dxvk64_native_call(vk, vn, 11, la) == 0 && m[5]) {
+            for (int k = 0; k < 6; k++) {
+                const float *v = (const float *)void_guest64_mapped(m[5] + voff + (vbase + idx[k]) * (uint64_t)stride, 16);
+                if (!v) continue;
+                float cl[4];
+                for (int r = 0; r < 4; r++) cl[r] = g_vs_c0[r*4] * v[0] + g_vs_c0[r*4+1] * v[1] + g_vs_c0[r*4+2] * v[2] + g_vs_c0[r*4+3];
+                fprintf(stderr, "[d3d9]   v%u = %g %g %g  clip %g %g %g %g\n", idx[k], v[0], v[1], v[2], cl[0], cl[1], cl[2], cl[3]);
+            }
+            uint64_t ua[1] = { 0 };
+            void_dxvk64_native_call(vk, vn, 12, ua);
+        }
+    }
+    if (vn) void_dxvk64_native_release(vn);
+    if (in) void_dxvk64_native_release(in);
+    void_heap64_free(scratch);
+}
+
+/* knob "force N M ..." with any of noz, noalphatest, noblend, nocull, nostencil, noscissor, colorwrite: those render
+ * states are set off (colour writes on) right before each draw of the listed vertex formats, and left so. */
+static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
+    if ((slot != 81 && slot != 82) || g_cur_decl < 0 || !knob("force ") || !knob_list_has("force", g_cur_decl)) return;
+    static const struct { const char *word; uint32_t state, value; } k[] = {
+        { "noz", 7, 0 }, { "noalphatest", 15, 0 }, { "noblend", 27, 0 }, { "nocull", 22, 1 }, { "nostencil", 52, 0 },
+        { "noscissor", 174, 0 }, { "colorwrite", 168, 0xF },
+    };
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++)
+        if (knob(k[i].word)) { uint64_t av[2] = { k[i].state, k[i].value }; void_dxvk64_native_call(KIND_DEVICE, device, 57, av); }
+    if (knob("magenta")) knobs_magenta(device);
+    if (knob("vbdump")) knobs_vbdump(device, slot, args);
+    else memset(g_vbdumped, 0, sizeof g_vbdumped);
+}
+
+static void knobs_tick(void) {
+    static uint64_t checked;
+    uint64_t now = void_host64_now_ns();
+    if (now - checked < 1000000000ull) return;
+    double secs = checked ? (double)(now - checked) / 1e9 : 1.0;
+    checked = now;
+    if (knob("stats"))
+        fprintf(stderr, "[d3d9] per second: %.0f draws, %.0f instanced stream settings, %.0f query issues, results %.0f zero, "
+                "%.0f non-zero, %.0f pending, %.0f forced visible\n", g_kst.draws / secs, g_kst.freq / secs, g_kst.issues / secs,
+                g_kst.zero / secs, g_kst.nonzero / secs, g_kst.pending / secs, g_kst.forced / secs);
+    if (knob("decls")) { fprintf(stderr, "[d3d9] --- vertex formats ---\n"); decls_report(secs); }
+    memset(&g_kst, 0, sizeof g_kst);
+    g_knob_words[0] = 0;
+    FILE *f = fopen(getenv("HOST64_D3D_KNOBS"), "r");
+    if (f) { size_t n = fread(g_knob_words, 1, sizeof g_knob_words - 1, f); g_knob_words[n] = 0; fclose(f); }
+    /* knob "frame": the next whole frame is traced as HOST64_TRACE_D3D=frame:N would, once per appearance of the word */
+    static int frame_armed;
+    if (knob("frame") && !frame_armed && g_d3d_trace != 1 && g_d3d_trace != 2) {
+        g_d3d_trace = 3; g_d3d_frame_at = g_d3d_frames_seen + 1; frame_armed = 1;
+        fprintf(stderr, "[d3d9] tracing frame %u\n", g_d3d_frame_at);
+    } else if (!knob("frame")) frame_armed = 0;
+}
+static void knobs_after(unsigned kind, unsigned slot, const uint64_t *a, uint64_t *r) {
+    static int query_kind = -2;
+    if (query_kind == -2) {
+        query_kind = -1;
+        for (unsigned k = 0; k < NKINDS; k++) if (!strcmp(dxvk64_interfaces[k].name, "IDirect3DQuery9")) query_kind = (int)k;
+    }
+    knobs_tick();
+    if (kind == KIND_DEVICE) {
+        if (slot == 81 || slot == 82) {
+            g_kst.draws++;
+            if (g_cur_decl >= 0) { g_decl[g_cur_decl].draws++; if (g_stream0_freq != 1) g_decl[g_cur_decl].instanced++; }
+            if (g_magenta_device) {                                 /* the game's pixel shader again */
+                uint64_t av[1] = { g_cur_ps };
+                void_dxvk64_native_call(KIND_DEVICE, g_magenta_device, 107, av);
+                g_magenta_device = NULL;
+            }
+        } else if (slot == 94 && a[0] < 4) {                        /* SetVertexShaderConstantF: keep c0-c3 */
+            const float *f = (const float *)void_guest64_mapped(a[1], 16 * (size_t)a[2]);
+            for (uint64_t i = 0; f && i < a[2] && a[0] + i < 4; i++) memcpy(g_vs_c0 + 4 * (a[0] + i), f + 4 * i, 16);
+        } else if (slot == 107) {                                   /* SetPixelShader */
+            g_cur_ps = a[0];
+        } else if (slot == 102) {                                   /* SetStreamSourceFreq(stream, setting) */
+            if ((uint32_t)a[1] != 1) g_kst.freq++;
+            if ((uint32_t)a[0] == 0) g_stream0_freq = (uint32_t)a[1];
+        } else if (slot == 87 && knob("decls")) decls_set(a[0]);    /* SetVertexDeclaration */
+        else if (slot == 89) g_cur_decl = -1;                        /* SetFVF */
+        return;
+    }
+    if ((int)kind != query_kind) return;
+    if (slot == 6) { g_kst.issues++; return; }                     /* Issue(flags) */
+    if (slot != 7 || (uint32_t)a[1] < 4) return;                   /* GetData(pData, size, flags) */
+    uint32_t *v = a[0] ? (uint32_t *)void_guest64_mapped(a[0], 4) : NULL;
+    if ((uint32_t)*r == 1) g_kst.pending++;
+    else if (*r == 0 && v) { if (*v) g_kst.nonzero++; else g_kst.zero++; }
+    if (knob("queries-visible") && v && ((uint32_t)*r == 1 || (*r == 0 && !*v))) { *v = 0x10000; *r = 0; g_kst.forced++; }
+}
+
 static void com_thunk(CPU *c) {
     unsigned kind, slot;
     if (!slot_get(void_dispatch64_import_target(c), &kind, &slot)) void_host64_fatal("Direct3D 9: unknown method sentinel");
@@ -293,16 +594,34 @@ static void com_thunk(CPU *c) {
         c->rax = (uint32_t)r;
         return;
     }
+    if (frame_traced && kind == KIND_DEVICE && (slot == 81 || slot == 82)) fprintf(stderr, "[d3d9]   decl %d\n", g_cur_decl);
+    if (frame_traced && kind == KIND_DEVICE && (slot == 37 || slot == 39)) {     /* SetRenderTarget(i, s), SetDepthStencilSurface(s) */
+        d3d_obj *t = find_obj(slot == 37 ? a[1] : a[0]);
+        uint64_t buf = t ? void_heap64_alloc(64, 1) : 0;
+        if (buf) {
+            uint64_t ga[1] = { buf };
+            const uint32_t *d = (const uint32_t *)void_guest64_mapped(buf, 32);
+            if (void_dxvk64_native_call(t->kind, t->native, 12, ga) == 0 && d)
+                fprintf(stderr, "[d3d9]   surface %ux%u format %u usage %x\n", d[6], d[7], d[0], d[2]);
+            void_heap64_free(buf);
+        }
+    }
     if (frame_traced && kind == KIND_DEVICE && (slot == 94 || slot == 109)) {          /* shader constants: register, pointer, count */
         const float *f = (const float *)void_guest64_mapped(a[1], 16);
-        for (unsigned i = 0; f && i < (unsigned)a[2] && i < 8; i++) fprintf(stderr, "[d3d9]   c%u = %g %g %g %g\n", (unsigned)a[0] + i, f[i*4], f[i*4+1], f[i*4+2], f[i*4+3]);
+        for (unsigned i = 0; f && i < (unsigned)a[2] && i < 32; i++) fprintf(stderr, "[d3d9]   c%u = %g %g %g %g\n", (unsigned)a[0] + i, f[i*4], f[i*4+1], f[i*4+2], f[i*4+3]);
     }
     if (frame_traced && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9") && slot == 12) {
         const float *f = g_last_vb_lock && g_last_vb_size ? (const float *)void_guest64_mapped(g_last_vb_lock, g_last_vb_size < 112 ? g_last_vb_size : 112) : NULL;
         for (unsigned i = 0; f && i < 28 && i < g_last_vb_size / 4; i++) fprintf(stderr, "%s%g", i ? " " : "[d3d9]   vb ", f[i]);
         fprintf(stderr, "\n");
     }
-    r = void_dxvk64_native_call(kind, o->native, slot, a);
+    if (g_knobs < 0) g_knobs = getenv("HOST64_D3D_KNOBS") != NULL;
+    if (g_knobs && kind == KIND_DEVICE) knobs_force(o->native, slot, a);
+    if (g_knobs && slot == 12 && buf_kind(kind)) buf_unlocking(o);
+    if (g_knobs && knobs_drop(kind, slot)) r = 0;
+    else r = void_dxvk64_native_call(kind, o->native, slot, a);
+    if (g_knobs) knobs_after(kind, slot, a, &r);
+    if (g_knobs && slot == 11 && r == 0 && buf_kind(kind)) buf_locked(o, a);
     if (!strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9") && slot == 11 && !r) {
         const uint64_t *pp = (const uint64_t *)void_guest64_mapped(a[2], 8); g_last_vb_lock = pp ? *pp : 0; g_last_vb_size = (unsigned)a[1];   /* Lock(offset, size, ppbData, flags) */
     }

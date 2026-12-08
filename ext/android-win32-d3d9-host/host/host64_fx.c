@@ -2112,6 +2112,29 @@ static void sh_GetShaderConstantTable(CPU *c) {                                 
     c->rax = *p ? DX_OK : 0x8876086Cu;
 }
 
+/* HOST64_DUMP_FX=<folder> also keeps every D3DXCompileShader input and output: NNNN_<profile>_<entry>.hlsl (macros
+ * and includes listed at the top, then the source) and the same name with .bin for the bytecode vkd3d made. */
+static void sh_dump(const char *text, size_t len, const sh_input *in, const char *entry, const char *profile,
+                    const void *code, size_t size, const char *msg) {
+    static unsigned n;
+    const char *dir = getenv("HOST64_DUMP_FX");
+    unsigned k = n++;
+    if (k % 100 == 0) fprintf(stderr, "[d3dx] D3DXCompileShader call %u: %s %s\n", k, profile, entry);
+    if (!dir || !*dir) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/sh%04u_%s_%.40s.hlsl", dir, k, profile, entry);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < in->n; i++) fprintf(f, "// macro %s=%s\n", in->names[i], in->values[i]);
+    for (int i = 0; i < in->ninc; i++) fprintf(f, "// include %s (%zu bytes)\n", in->inc[i].name, in->inc[i].size);
+    if (msg) fprintf(f, "// compiler: %s\n", msg);
+    fwrite(text, 1, len, f);
+    fclose(f);
+    if (!code) return;
+    snprintf(path, sizeof path, "%s/sh%04u_%s_%.40s.bin", dir, k, profile, entry);
+    if ((f = fopen(path, "wb"))) { fwrite(code, 1, size, f); fclose(f); }
+}
+
 /* (src, len, defines, include, function, profile, flags, ppShader, ppErrors, ppConstantTable) */
 static void sh_CompileShader(CPU *c) {
     sh_input in; const char *text;
@@ -2126,6 +2149,7 @@ static void sh_CompileShader(CPU *c) {
     *pshader = ok ? sh_buffer(code, size) : 0;
     sh_errors(dx_stack(c, 8), ok ? NULL : msg);
     if (!ok) fprintf(stderr, "[d3dx] D3DXCompileShader %s %s failed:\n%s\n", entry, profile, msg ? msg : "(no message)");
+    sh_dump(text, (size_t)(uint32_t)A1(c), &in, entry, profile, ok ? code : NULL, size, msg);
     uint64_t *ptable = dx_stack(c, 9) ? (uint64_t *)void_guest64_mapped(dx_stack(c, 9), 8) : NULL;
     if (ptable) {
         const uint64_t *o = *pshader ? (const uint64_t *)void_guest64_mapped(*pshader, 24) : NULL;
