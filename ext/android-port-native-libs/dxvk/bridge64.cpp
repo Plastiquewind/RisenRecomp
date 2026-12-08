@@ -133,15 +133,33 @@ uint32_t surface_status(const Context &c) {
   return D3D_OK;
 }
 
+/* How many elements a pointer argument covers. The rule is found from the method's name once per (interface, slot,
+ * argument) and kept: comparing names on every call was a visible share of the game thread. */
+enum : uint8_t {RuleUnknown,RuleOne,RuleFloat4,RuleCount,RuleFour,RulePalette,RuleClear,RuleDeclaration};
+uint8_t element_rule(const Context &c,const char *method,size_t index) {
+  if(index==1&&c.kind==Kind::IDirect3DDevice9&&(c.slot==94||c.slot==109))return RuleFloat4;
+  if((strstr(method,"ShaderConstantF")||strstr(method,"ShaderConstantI"))&&index==1)return RuleFloat4;
+  if(strstr(method,"ShaderConstantB")&&index==1)return RuleCount;
+  if((!strcmp(method,"SetClipPlane")||!strcmp(method,"GetClipPlane"))&&index==1)return RuleFour;
+  if((!strcmp(method,"SetPaletteEntries")||!strcmp(method,"GetPaletteEntries"))&&index==1)return RulePalette;
+  if(!strcmp(method,"Clear")&&index==1)return RuleClear;
+  if(!strcmp(method,"GetDeclaration")&&index==0)return RuleDeclaration;
+  return RuleOne;
+}
 size_t elements(const Context &c,const char *method,size_t index) {
-  if(index==1&&c.kind==Kind::IDirect3DDevice9&&(c.slot==94||c.slot==109))return size_t(c.a[2])*4;
-  if((strstr(method,"ShaderConstantF")||strstr(method,"ShaderConstantI"))&&index==1)return size_t(c.a[2])*4;
-  if(strstr(method,"ShaderConstantB")&&index==1)return size_t(c.a[2]);
-  if((!strcmp(method,"SetClipPlane")||!strcmp(method,"GetClipPlane"))&&index==1)return 4;
-  if((!strcmp(method,"SetPaletteEntries")||!strcmp(method,"GetPaletteEntries"))&&index==1)return 256;
-  if(!strcmp(method,"Clear")&&index==1)return size_t(c.a[0]);
-  if(!strcmp(method,"GetDeclaration")&&index==0)return ref<UINT>(c.a[1]);
-  return 1;
+  static uint8_t rules[size_t(Kind::Count)][128][12];
+  uint8_t &rule=rules[size_t(c.kind)%size_t(Kind::Count)][c.slot&127][index%12];
+  if(c.slot>=128||index>=12)rule=element_rule(c,method,index);
+  else if(rule==RuleUnknown)rule=element_rule(c,method,index);
+  switch(rule){
+    case RuleFloat4:return size_t(c.a[2])*4;
+    case RuleCount:return size_t(c.a[2]);
+    case RuleFour:return 4;
+    case RulePalette:return 256;
+    case RuleClear:return size_t(c.a[0]);
+    case RuleDeclaration:return ref<UINT>(c.a[1]);
+    default:return 1;
+  }
 }
 template<class T,class=void>struct IsInterface:std::false_type{};
 template<class T>struct IsInterface<T,std::void_t<decltype(KindOf<std::remove_cv_t<T>>::value)>>:std::true_type{};
