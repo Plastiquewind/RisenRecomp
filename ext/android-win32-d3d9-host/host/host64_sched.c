@@ -291,9 +291,14 @@ int void_sched64_wait_keys(int (*ready)(void *), void *arg, uint64_t timeout_ms,
 }
 
 static int never(void *a) { (void)a; return 0; }
+/* Sleep waits on a key nobody notifies. With no keys it would wait on any change: while one thread polled with
+ * Sleep(n), every critical section the loading thread released took g_m and woke the sleeper, which slept again, and
+ * the loading thread spent 40% of its time in futex calls. */
+static uint64_t g_sleep_key;
 void void_sched64_sleep(uint32_t ms) {
     if (!ms) { void_sched64_yield(); return; }
-    void_sched64_wait(never, NULL, ms);
+    const uint64_t key = (uint64_t)(uintptr_t)&g_sleep_key;
+    void_sched64_wait_keys(never, NULL, ms, &key, 1);
 }
 
 /* ---- threads ---- */
