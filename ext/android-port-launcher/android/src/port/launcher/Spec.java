@@ -72,6 +72,8 @@ final class Spec {
         String page;
         int defaultMinRamGiB;
         boolean arm64Only;
+        /** Shown and passed to the game only on a screen at least this wide (long side over short side); 0: always. */
+        double minScreenAspect;
         Object title, hint;
         List<String> only = new ArrayList<>();
         List<String> choices = new ArrayList<>();
@@ -216,6 +218,7 @@ final class Spec {
             option.value = String.valueOf(o.opt("default") != null ? o.opt("default") : "");
             option.defaultMinRamGiB = o.optInt("defaultMinRamGiB", 0);
             option.arm64Only = o.optBoolean("arm64Only", false);
+            option.minScreenAspect = o.optDouble("minScreenAspect", 0);
             option.extra = o.optString("extra", "");
             option.page = o.optString("page", "game");
             option.title = o.opt("title") != null ? o.opt("title") : option.key;

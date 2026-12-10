@@ -91,8 +91,10 @@ SAME_UNIT_WRAPS = list(GAME_BUILD.get("same_unit_wraps", []))
 
 
 def host_c_sources():
-    """The host's C sources and the game layer's."""
-    return sorted(source for folder in HOST_DIRS for source in folder.glob("*.c"))
+    """The host's C sources and the game layer's. The 64-bit host's files (host64*.c) belong to build_android64.py
+    and are left out."""
+    return sorted(source for folder in HOST_DIRS for source in folder.glob("*.c")
+                  if not (folder == port.HOST / "host" and source.name.startswith("host64")))
 
 # The inputs of the three optimisations of the lifted code that are on by default (see apply_protocol_defaults):
 # a ext/x86-recomp-lifter/tools/call_protocol.py summary and a ext/x86-recomp-lifter/tools/x87_locals.py plan (both made on first use, about 15 minutes, from

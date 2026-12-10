@@ -91,6 +91,7 @@ public final class Launch {
 
     static String option(Context context, Spec.Option option) {
         if (option.arm64Only && !android.os.Process.is64Bit()) return "0";
+        if (!fitsScreen(context, option)) return "";
         String saved = State.get(context, State.CHOICES, "option." + option.key, null);
         if (saved != null) return saved;
         if (option.defaultMinRamGiB <= 0) return option.value;
@@ -98,6 +99,23 @@ public final class Launch {
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         if (manager != null) manager.getMemoryInfo(memory);
         return memoryDefault(option, memory.totalMem);
+    }
+
+    /** Whether the option applies to this device's screen (minScreenAspect). */
+    static boolean fitsScreen(Context context, Spec.Option option) {
+        if (option.minScreenAspect <= 0) return true;
+        android.hardware.display.DisplayManager displays =
+            (android.hardware.display.DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE);
+        android.view.Display display = displays != null ? displays.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (display == null) return true;
+        android.graphics.Point size = new android.graphics.Point();
+        display.getRealSize(size);
+        return fitsScreen(option.minScreenAspect, size.x, size.y);
+    }
+
+    static boolean fitsScreen(double minAspect, int width, int height) {
+        int longSide = Math.max(width, height), shortSide = Math.min(width, height);
+        return minAspect <= 0 || shortSide <= 0 || (double)longSide / shortSide >= minAspect;
     }
 
     static String memoryDefault(Spec.Option option, long totalMem) {

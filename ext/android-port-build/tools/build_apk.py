@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import ssl
 import struct
@@ -28,6 +29,16 @@ LAUNCHER = port.LAUNCHER
 
 def run(*args):
     subprocess.run([str(arg) for arg in args], cwd=ROOT, check=True)
+
+
+def signer_certificate(java, signer, apk):
+    """The SHA-256 of the certificate the APK is signed with, as apksigner reports it."""
+    result = subprocess.run([str(java / "java.exe"), "-jar", str(signer), "verify", "--print-certs", str(apk)],
+                            cwd=ROOT, check=True, capture_output=True, text=True)
+    digests = re.findall(r"^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$", result.stdout, re.MULTILINE)
+    if len(digests) != 1:
+        raise ValueError(f"No single signer certificate in {apk}")
+    return digests[0]
 
 
 def strip_for_apk(source, target, strip):
@@ -203,6 +214,7 @@ def main():
         signer = tools / "lib/apksigner.jar"
         sign = ["--ks", keystore_path, "--ks-pass", password] + (["--ks-key-alias", alias] if alias else [])
         certificate_sha = None
+        signing = "release keystore"
     elif config and config.is_file():
         signing = json.loads(config.read_text())["signer"]
         signer_dir = Path(signing["dir"])
@@ -216,6 +228,7 @@ def main():
         if certificate_sha != signing["expected_cert_sha256"]:
             parser.error("Configured signing certificate SHA256 mismatch")
         sign = ["--key", key, "--cert", certificate]
+        signing = "signer config"
     else:
         keystore = ROOT / "build/android/debug.keystore"
         if not keystore.exists():
@@ -226,6 +239,7 @@ def main():
         signer = tools / "lib/apksigner.jar"
         sign = ["--ks", keystore, "--ks-pass", "pass:android", "--key-pass", "pass:android"]
         certificate_sha = None
+        signing = "debug keystore build/android/debug.keystore"
     with tempfile.TemporaryDirectory(prefix="apk-", dir=out.parent) as temporary:
         stage = Path(temporary)
         packaged_library = stage / port.LIBRARY_FILE
@@ -261,14 +275,13 @@ def main():
             parser.error("The launcher base is missing: add it as ext/android-port-launcher (git subtree) or beside the project")
         sys.path.insert(0, str(LAUNCHER / "tools"))
         import launcher as port_launcher
-        import re
         manifest_text = (ROOT / "android/app/AndroidManifest.xml").read_text(encoding="utf-8")
-        name = release_version(manifest_text, args.version)
-        manifest_text = re.sub(r'android:versionCode="\d+"', f'android:versionCode="{version_code(name)}"', manifest_text)
-        manifest_text = re.sub(r'android:versionName="[^"]*"', f'android:versionName="{name}"', manifest_text)
+        version_name = release_version(manifest_text, args.version)
+        manifest_text = re.sub(r'android:versionCode="\d+"', f'android:versionCode="{version_code(version_name)}"', manifest_text)
+        manifest_text = re.sub(r'android:versionName="[^"]*"', f'android:versionName="{version_name}"', manifest_text)
         versioned = stage / "AndroidManifest.xml"
         versioned.write_text(manifest_text, encoding="utf-8")
-        print(f"version {name} (versionCode {version_code(name)})", flush=True)
+        print(f"version {version_name} (versionCode {version_code(version_name)})", flush=True)
         prepared = port_launcher.prepare(ROOT / "android/port.json", versioned, stage / "launcher")
         shutil.copytree(Path(prepared["assets"]) / "launcher", assets / "launcher")
         # The launcher's Vulkan driver check (process :probe) behind the DXVK modes.
@@ -301,6 +314,11 @@ def main():
         run(tools / "zipalign.exe", "-f", "-P", "16", "4", unsigned, stage / "aligned.apk")
         run(java / "java.exe", "-jar", signer, "sign", *sign, "--out", out, stage / "aligned.apk")
         run(java / "java.exe", "-jar", signer, "verify", "--verbose", out)
+        # The receipt names the certificate the APK really carries, whatever signed it: releases must all
+        # carry the same one, and a debug-signed APK neither installs over a release nor takes its updates.
+        signed_sha = signer_certificate(java, signer, out)
+        if certificate_sha and signed_sha != certificate_sha:
+            raise ValueError("The signed APK does not carry the configured certificate")
         run(tools / "zipalign.exe", "-c", "-P", "16", "4", out)
     if any(sha(path) != digest for path, digest in pinned.items()):
         raise ValueError("Native dependencies changed during APK packaging")
@@ -310,7 +328,8 @@ def main():
                "library_bytes": len(data), "packaged_library_bytes": packaged_library_size,
                "strip_tool_sha256": sha(strip),
                "package": port.manifest_package(), "native_dependencies": native_pins,
-               "signer_certificate_sha256": certificate_sha or "debug keystore build/android/debug.keystore",
+               "version_name": version_name, "version_code": version_code(version_name),
+               "signing": signing, "signer_certificate_sha256": signed_sha,
                "renderers": [m["id"] for m in port.port_spec().get("renderers", {}).get("modes", [])],
                "audio": "none yet (64-bit host)" if args.host64 else "OpenAL Soft / Oboe AAudio",
                "launcher": {"package": prepared["package"], "commit": port_launcher.git_commit(LAUNCHER),

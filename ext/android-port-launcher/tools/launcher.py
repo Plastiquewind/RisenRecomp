@@ -140,6 +140,9 @@ def validate(spec):
              f"option {o.get('key')}: defaultMinRamGiB must be an integer from 0 to 1024")
         need(not minimum or o.get("type", "bool") == "bool",
              f"option {o.get('key')}: defaultMinRamGiB requires a bool option")
+        aspect = o.get("minScreenAspect", 0)
+        need(type(aspect) in (int, float) and (aspect == 0 or 1 <= aspect <= 4),
+             f"option {o.get('key')}: minScreenAspect must be 0 or a number from 1 to 4")
         need(type(o.get("arm64Only", False)) is bool,
              f"option {o.get('key')}: arm64Only must be a boolean")
         for only in o.get("only", []):

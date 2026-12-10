@@ -1422,6 +1422,7 @@ public final class LauncherActivity extends Activity {
         }
         for (Spec.Option o : list) {
             if (o.arm64Only && !android.os.Process.is64Bit()) continue;
+            if (!Launch.fitsScreen(this, o)) continue;
             int at = java.util.Arrays.asList(PAGES).indexOf(o.page);
             if (at < 0 || at == PAGES.length - 1) at = 0;
             if (cards[at] == null) cards[at] = section(optionPages[at], Texts.OPTIONS);

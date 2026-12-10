@@ -214,7 +214,8 @@ def tool_checks(folder):
     memory_option = dict(key="large_address_aware", type="bool", default="0", defaultMinRamGiB=5, arm64Only=True)
     launcher.validate(dict(spec, options=[memory_option]))
     for change in ({"defaultMinRamGiB": -1}, {"defaultMinRamGiB": 5.5}, {"defaultMinRamGiB": True},
-                   {"defaultMinRamGiB": 1025}, {"type": "text"}, {"arm64Only": "true"}):
+                   {"defaultMinRamGiB": 1025}, {"type": "text"}, {"arm64Only": "true"},
+                   {"minScreenAspect": 0.5}, {"minScreenAspect": "1.8"}):
         try:
             launcher.validate(dict(spec, options=[dict(memory_option, **change)]))
             raise AssertionError("invalid RAM default must be refused: " + repr(change))

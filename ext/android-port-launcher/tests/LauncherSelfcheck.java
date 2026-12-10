@@ -80,6 +80,10 @@ public final class LauncherSelfcheck {
         check("1".equals(Launch.memoryDefault(option, minimum)), "4 GB mode defaults on at 5 GiB RAM");
         check("1".equals(Launch.memoryDefault(option, 12L << 30)), "RAM threshold uses 64-bit arithmetic");
         check("0".equals(Launch.memoryDefault(option, 0)), "unavailable RAM information defaults off");
+        check(!Launch.fitsScreen(1.8, 1920, 1080), "a 16:9 screen is below a 1.8 screen aspect");
+        check(Launch.fitsScreen(1.8, 1080, 2340), "a 19.5:9 portrait size fits a 1.8 screen aspect");
+        check(Launch.fitsScreen(0, 1024, 768), "no screen aspect: every screen fits");
+        check(Launch.fitsScreen(1.8, 0, 0), "an unknown screen size shows the option");
     }
 
     /** The player's own Turnip driver: packages with and without meta.json, a bare library, refusals. */

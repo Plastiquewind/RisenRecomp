@@ -36,6 +36,16 @@ found through `ANDROID_SDK_ROOT`, ninja through `NINJA` or the SDK's CMake; both
 The pins: `dependencies-sources.json` (archives and commits), `dependencies-dxvk.json` (every DXVK source file),
 `dependencies-turnip.json`, `dependencies-vkd3d.json` and `dependencies-audio.json` (build options).
 
+Mesa is built from the pinned commit with the patches in `patches/mesa`, which `tools/build_turnip.py` applies in
+name order and which are pinned by hash in `dependencies-turnip.json`. Each patch says in its own comment why it is
+needed. `0001-turnip-wait-for-cp-writes-before-draws.patch` makes Turnip wait for the command processor's own memory
+writes before every draw on Adreno 7xx and later GPUs; without it an Adreno 740 draws with half-written data, which
+shows as flickering, stretched geometry. Adreno 6xx GPUs do not show the bug and keep Turnip's own code, since the
+waits slowed a CPU-bound game there. `0002-turnip-no-ubwc-on-a7xx.patch` turns off UBWC compression for Turnip's
+own images on Adreno 7xx and later: with it, an Adreno 740 hands the system frames that come out as blocks of black
+whenever SurfaceFlinger composites them on the GPU (the gesture bar, the recents animation), although the display
+reads them correctly. No slowdown was noticed on that GPU.
+
 ## Using it in a game repository
 
 Add it as a git subtree at `ext/android-port-native-libs`:
