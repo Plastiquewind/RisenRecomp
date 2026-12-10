@@ -36,6 +36,10 @@
 #define PORT_HOST_STACK_SIZE (64u << 20)
 /* 1: Turnip renders in sysmem unless the player's turnip-flags.txt says "gmem". */
 #define PORT_TURNIP_SYSMEM 0
+/* The game thread trades the host lock with other guest threads many times a frame: with 200 retries it
+ * slept about a fifth of its time waiting. On the beach (Low preset, 960x540, 60 s runs) 5000 gave 51.4 and 51.7 fps
+ * against 50.9 and 50.2, with no difference in temperature. */
+#define PORT_HOST64_LOCK_SPIN 5000
 
 /* ------------------------------------------------------------- tables */
 /* System DLLs the host answers itself besides its own list (pe.c): no file is looked for. */
