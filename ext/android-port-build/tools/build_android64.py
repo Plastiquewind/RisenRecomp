@@ -86,8 +86,11 @@ def main():
         parser.error(f"--opt-module: no such module {', '.join(sorted(unknown))}")
     for ident, folder in modules:
         # RECOMP64_SITE_CACHE: each indirect call site keeps the lifted body it reached last (cpu64.h); the host's
-        # HOST64_SITE_CACHE=0 turns the caches off at run time.
-        flags = common + ["-w", "-DRECOMP64_SITE_CACHE", "-I" + str(folder)]
+        # HOST64_SITE_CACHE=0 turns the caches off at run time. RECOMP64_CONST_GUEST_BASE: the host sets the guest
+        # base once, before any lifted code runs, so lifted bodies load it once. The capture-tracking limit keeps
+        # LLVM from ignoring the bodies' restrict CPU in large functions, which use it more than 100 times.
+        flags = common + ["-w", "-DRECOMP64_SITE_CACHE", "-DRECOMP64_CONST_GUEST_BASE",
+                          "-mllvm", "-capture-tracking-max-uses-to-explore=100000", "-I" + str(folder)]
         if ident in module_opt:
             flags = [f"-O{module_opt[ident]}" if f.startswith("-O") else f for f in flags]
         renames = [f"-Drecomp_dispatch_table={ident}_dispatch_table", f"-Drecomp_dispatch_count={ident}_dispatch_count",
