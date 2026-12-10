@@ -3,4 +3,4 @@
      tools/game_build.py) on the 72 dp visible square of the 108 dp adaptive canvas: square masks show all of it,
      round masks crop its corners. -->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@drawable/ic_game" android:inset="18dp" />
+    android:drawable="@drawable/ic_game" android:inset="16.667%" />
