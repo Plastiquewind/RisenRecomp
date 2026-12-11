@@ -1,11 +1,14 @@
 """The launcher's backdrop and the loading screen, composed at build time.
 
-    python tools/launcher_art.py backdrop|splash OUT.jpg     (tools/game_build.py calls both)
+    python tools/launcher_art.py backdrop|splash OUT.jpg     (tools/game_build.py uses these and splash_from)
 
-backdrop: drawn here (a dark bronze sky, embers, a ridge): no art of the game.
+backdrop: the port's loading screen, blurred and darkened, when one is given; else a dark bronze sky, embers and a
+          ridge drawn here.
 splash:   the logo of the installed game's bin/splash.bmp, cut from its flat grey and set on a dark bronze gradient.
-          The bitmap is read from the player's own installation and the result goes into the APK's resources only;
-          the repository holds none of the game's art. Requires Pillow.
+          The bitmap is read from the player's own installation and the result goes into the APK's resources only.
+          When the app's resources already hold a game_splash.jpg, that image is the loading screen instead; it is
+          centred on a wider canvas of its own blurred colours so a phone's centre-crop never cuts the picture.
+          Requires Pillow.
 """
 import json
 import math
@@ -15,10 +18,11 @@ import re
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
 ROOT = Path(__file__).resolve().parents[1]
 WIDTH, HEIGHT = 1920, 1080
+SPLASH_WIDTH = 2560   # a 21:9 canvas: the loading screen's centre-crop leaves a 16:9 picture whole
 
 
 def game_folder():
@@ -58,6 +62,27 @@ def _grain(image, amount):
     return ImageChops.add(image, Image.merge("RGB", (noise, noise, noise)), scale=1.0, offset=-128)
 
 
+def _cover(image, size=(WIDTH, HEIGHT)):
+    """Scale the picture to fill the size and crop the overflow, centred."""
+    target_w, target_h = size
+    scale = max(target_w / image.width, target_h / image.height)
+    w, h = max(target_w, round(image.width * scale)), max(target_h, round(image.height * scale))
+    image = image.resize((w, h), Image.LANCZOS)
+    left, top = (w - target_w) // 2, (h - target_h) // 2
+    return image.crop((left, top, left + target_w, top + target_h))
+
+
+def _feather(size, edge):
+    """An opaque mask that fades out over the left and right edges, for pasting a picture into a surround."""
+    mask = Image.new("L", size, 255)
+    draw = ImageDraw.Draw(mask)
+    for x in range(edge):
+        alpha = int(255 * x / edge)
+        draw.line((x, 0, x, size[1]), fill=alpha)
+        draw.line((size[0] - 1 - x, 0, size[0] - 1 - x, size[1]), fill=alpha)
+    return mask
+
+
 def _logo(bitmap):
     """The splash bitmap is the logo on a flat grey: cut the grey away, from the border inward and in enclosed gaps."""
     image = Image.open(bitmap).convert("RGB")
@@ -81,9 +106,19 @@ def _logo(bitmap):
     return rgba
 
 
-def backdrop(target):
+def backdrop(target, source=None):
+    """Draw the launcher's backdrop, or derive it from a source picture (the port's loading screen): blurred and
+    darkened so cards stay readable."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    source = Path(source) if source is not None else None
+    if source is not None and source.is_file():
+        image = _cover(Image.open(source).convert("RGB"))
+        image = image.resize((WIDTH // 4, HEIGHT // 4), Image.LANCZOS).filter(ImageFilter.GaussianBlur(9))
+        image = image.resize((WIDTH, HEIGHT), Image.BICUBIC)
+        image = Image.blend(image, Image.new("RGB", image.size, (9, 10, 18)), 0.30)
+        _grain(image, 0.06).save(target, quality=82)
+        return
     small = _radial((WIDTH // 4, HEIGHT // 4), (WIDTH // 8, int(HEIGHT // 4 * .95)), (58, 38, 20), (8, 6, 4), WIDTH // 4 * .85)
     image = small.resize((WIDTH, HEIGHT), Image.BICUBIC)
     rng = random.Random(7)
@@ -126,6 +161,22 @@ def splash(target, game=None):
     out.alpha_composite(logo, at)
     _grain(out.convert("RGB"), 0.10).save(target, quality=84)
     return True
+
+
+def splash_from(source, target):
+    """The supplied picture as the loading screen: a 16:9 centre on a wider canvas of its own blurred, darkened
+    colours, so the game's centre-crop on a phone crops the surround, not the picture."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(source) as opened:
+        picture = ImageOps.exif_transpose(opened).convert("RGB")
+    art = _cover(picture, (WIDTH, HEIGHT))
+    surround = _cover(picture, (SPLASH_WIDTH, HEIGHT))
+    surround = surround.resize((SPLASH_WIDTH // 6, HEIGHT // 6), Image.LANCZOS).filter(ImageFilter.GaussianBlur(8))
+    surround = surround.resize((SPLASH_WIDTH, HEIGHT), Image.BICUBIC)
+    surround = Image.blend(surround, Image.new("RGB", surround.size, (6, 7, 12)), 0.55)
+    surround.paste(art, ((SPLASH_WIDTH - art.width) // 2, (HEIGHT - art.height) // 2), _feather(art.size, 128))
+    surround.save(target, quality=88)
 
 
 if __name__ == "__main__":
