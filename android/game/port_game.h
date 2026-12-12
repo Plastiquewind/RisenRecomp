@@ -26,7 +26,10 @@
 #define PORT_GAME_EXE "Risen.exe"                           /* the Steam build is 64-bit */
 #define PORT_GAME_EXE_PATH PORT_GAME_ROOT "\\" PORT_GAME_BIN "\\" PORT_GAME_EXE
 /* The arguments after the executable when nothing else gives a command line. */
-#define PORT_GAME_ARGS "-nosplash "                         /* as the Windows build is launched by its launcher */
+/* -controllermode: gamepad mode from the start, as Steam launches the game for a controller. Risen.exe passes it on
+ * to the engine and Game.dll then forces the controller input mode. A -keyboardmode in VOID_EXTRA_ARGS still wins:
+ * Risen.exe checks -keyboardmode first and passes on only one of the two. */
+#define PORT_GAME_ARGS "-nosplash -controllermode "
 /* The game's data and userdata when no launcher passes folders (the command-line build). */
 #define PORT_GAME_STORAGE "/sdcard/Risen"
 
