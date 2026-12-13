@@ -2,8 +2,9 @@
 
 The 64-bit host this port runs on (`ext/android-win32-d3d9-host/host/host64_*.c`) and the 64-bit lifting tools
 were written for it. It also contains code from phys-winner's ports (GPL-3.0-or-later), by way of the shared
-repositories made from our Batman: Arkham City Android port (<https://github.com/Plastiquewind/BatmanArkhamCityRecomp>),
-which was built on their Unreal Tournament 3 port (<https://github.com/phys-winner/pc_decomp_ut3>):
+repositories made from the Batman: Arkham City Android port by this port's author
+(<https://github.com/Plastiquewind/BatmanArkhamCityRecomp>), which was built on phys-winner's Unreal Tournament 3 port
+(<https://github.com/phys-winner/pc_decomp_ut3>):
 - The Direct3D 9 of the OpenGL ES renderer (`ext/android-win32-d3d9-host/host/d3d9_*.c`, with MojoShader) comes from
   the compatibility host of their Heroes V port, itself based on their The Void port. That project's authored port
   code is GPL-3.0-or-later; its license and original notices are retained in
