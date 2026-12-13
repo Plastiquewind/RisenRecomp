@@ -138,9 +138,12 @@ To publish a release:
 
 ## Install and supply the game
 
-1. Install the APK (Android 11+, arm64-v8a): `adb install -r --no-incremental build/apk/risen.apk`.
-   (Incremental installs leave copies of earlier versions behind on some devices until a reboot; an uninstall
-   deletes the saves.)
+1. Install the APK (Android 11+, arm64-v8a): download `risen.apk` from the
+   [latest release](https://github.com/Plastiquewind/RisenRecomp/releases/latest), or install your own build with
+   `adb install -r --no-incremental build/apk/risen.apk`. (Incremental installs leave copies of earlier versions
+   behind on some devices until a reboot; an uninstall deletes the saves.) Release APKs are signed with the release
+   key, so a build signed with your debug key does not install over one, and the other way round, without an
+   uninstall.
 2. Copy the `bin` and `data` folders of the Steam installation to the device, for example to `/sdcard/Risen/game`,
    or pack them into a ZIP. In the launcher choose **Folder…** or **ZIP archive…** on the **Game** page.
 3. **Choose a renderer** on the **Display & graphics** page:
@@ -153,18 +156,37 @@ To publish a release:
    (`risen.log`; `risen-crash.txt` after a crash). An empty file named `verbose` in that folder turns on the host's
    verbose log.
 
+## Launcher options
+
+Besides the game files and the renderer, the launcher offers:
+
+- **Frame rate limit** (Display & graphics): 30, 40, 45 or 60 fps (the default), or the screen's highest refresh
+  rate.
+- **FPS counter** (Display & graphics): off (the default), frame rate and frame times, or those plus the system:
+  CPU and its clocks, the game's load, GPU and driver, memory, thermal state, battery, screen.
+- **Skip the opening videos** (Game): off by default. With it on, the game starts without the publisher and
+  developer logos.
+- **On-screen controls** and their opacity (Controls); see below.
+- **Crash monitor** (Diagnostics): off by default. With it on, the game is started from a second process that stays
+  behind and, when the game stops unexpectedly, shows why from `risen-crash.txt`, ready to be attached to an issue.
+- **Language** (About): the launcher's texts in English, Russian, German or Polish (the system's language by
+  default). The game's own language is the one of the installation you copied.
+
+The launcher also checks this repository's releases for updates; see below.
+
 ## Controls
 
 The game runs in controller mode, as Steam launches it for a gamepad.
 
-- **A physical controller** is XInput controller 0. Triggers, sticks, the d-pad, the face and shoulder buttons,
-  Back and Start are mapped; plugging one in hides the on-screen pad.
-- **The on-screen pad** shows whenever no physical gamepad is connected. The left half of the screen is a floating
-  movement stick where the thumb lands; dragging on the right half turns the camera. A/B/X/Y, LB/RB, LT/RT, the
-  d-pad, Back and Start are drawn on top. A tap that is not a button also clicks the mouse at that point, so the
-  game's menus can be used by touch.
-- **On-screen controls opacity** (Controls page) sets how strongly the pad is drawn; it does not hide it.
-- **FPS counter** (Display page) is off by default.
+- **A physical controller** is XInput controller 0, reported to the game from the start, as on Windows. Triggers,
+  sticks, the d-pad, the face and shoulder buttons, Back and Start are mapped.
+- **The on-screen pad** is drawn over the game. The left half of the screen is a floating movement stick where the
+  thumb lands; dragging on the right half turns the camera. A/B/X/Y, LB/RB, LT/RT, the d-pad, Back and Start are
+  drawn on top. A tap that is not a button also clicks the mouse at that point, so the game's menus can be used by
+  touch. The arrow button at the bottom centre hides the pad and brings it back.
+- **On-screen controls** (Controls page): *Auto* (the default) hides the pad while a physical gamepad is in use and
+  shows it again when a finger touches the screen; *Always visible* and *Always hidden* fix it.
+  **On-screen controls opacity** sets how strongly it is drawn.
 
 ## Checks
 
