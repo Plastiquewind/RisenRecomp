@@ -398,12 +398,17 @@ final class TouchPad extends View {
         return true;
     }
 
+    /** A finger touched the screen while the pad is hidden. In auto mode the pad comes back, and the touch is
+     *  spent on that (true); GameActivity sends touches to the mouse while the pad is hidden, so they never
+     *  reach this view's onTouchEvent. */
+    boolean wake() {
+        if (mode != MODE_AUTO || !padInUse) return false;
+        padInUse = false;
+        updateVisibility();
+        return true;
+    }
+
     private void down(int id, float x, float y, long time) {
-        /* A finger on the screen in auto mode: the pad comes back. */
-        if (mode == MODE_AUTO && padInUse) {
-            padInUse = false;
-            updateVisibility();
-        }
         if (!shown || userHidden) return;
         Touch t = slot(id);
         if (t == null) t = freeSlot();

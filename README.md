@@ -192,12 +192,13 @@ The game runs in controller mode, as Steam launches it for a gamepad.
     other than that button do nothing.
 - **On-screen controls** (Controls page) chooses when the pad is shown:
   - *Auto* (the default): shown while no physical gamepad is connected. Connecting one, or pressing any of its
-    buttons, hides the pad; disconnecting the last one shows it again.
+    buttons, hides the pad; touching the screen or disconnecting the last gamepad shows it again. The touch that
+    brings the pad back does nothing else.
   - *Always visible*: the pad stays, and it is controller 0 even when a physical gamepad is connected, so that
     gamepad's input is not used.
   - *Always hidden*: no pad.
 
-  Whenever the pad is hidden, the touchscreen is a mouse: one finger moves the pointer, and touching holds the left
+  With *Always hidden*, the touchscreen is a mouse: one finger moves the pointer, and touching holds the left
   button.
 - **On-screen controls opacity** (Controls page) sets how strongly the pad is drawn, from 10 to 100 percent
   (60 by default).

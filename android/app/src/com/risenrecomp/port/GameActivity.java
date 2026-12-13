@@ -287,6 +287,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         int w = root.getWidth(), h = root.getHeight();
         if (!started || w <= 0 || h <= 0) return super.dispatchTouchEvent(event);
         int action = event.getActionMasked();
+        /* Auto mode with a gamepad in use: a finger brings the pad back. That touch is spent on it, so it does not
+           click the game; the rest of the gesture goes to the now visible pad, which ignores a gesture it did not
+           see start. */
+        if (action == MotionEvent.ACTION_DOWN && touchPad != null && touchPad.wake()) return true;
         boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE;
         if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP
             && action != MotionEvent.ACTION_CANCEL) return true;
