@@ -1,11 +1,21 @@
 # Third-party notices
 
-This port is based on phys-winner's Unreal Tournament 3 port
-(<https://github.com/phys-winner/pc_decomp_ut3>, GPL-3.0-or-later). Its Win32/D3D9 compatibility host in
-`ext/android-win32-d3d9-host` and the private ARM64 runtime come from phys-winner's Heroes V port, itself based on
-their The Void port. That project's authored port code is GPL-3.0-or-later; its license and original notices are
-retained in `ext/android-win32-d3d9-host/reference/homm5/`. Upstream-derived portions retain the terms described
-below. Exact source and copied-file hashes are recorded in the shared repositories' dependency records.
+The 64-bit host this port runs on (`ext/android-win32-d3d9-host/host/host64_*.c`) and the 64-bit lifting tools
+were written for it. It also contains code from phys-winner's ports (GPL-3.0-or-later), by way of the shared
+repositories made from their Unreal Tournament 3 port (<https://github.com/phys-winner/pc_decomp_ut3>) and the
+Batman: Arkham City Android port (<https://github.com/Plastiquewind/BatmanArkhamCityRecomp>):
+- The Direct3D 9 of the OpenGL ES renderer (`ext/android-win32-d3d9-host/host/d3d9_*.c`, with MojoShader) comes from
+  the compatibility host of their Heroes V port, itself based on their The Void port. That project's authored port
+  code is GPL-3.0-or-later; its license and original notices are retained in
+  `ext/android-win32-d3d9-host/reference/homm5/`, and the copied files' hashes in
+  `ext/android-win32-d3d9-host/dependencies-host.json`.
+- The launcher (`ext/android-port-launcher`), including `zipmount.c`, which the host's file layer uses to play the
+  game from a stored ZIP, derives from their launcher base for static-recompilation ports.
+- DXVK's Android WSI derives from their Frostpunk port (below).
+- The build tools in `ext/android-port-build` come from their static-recompilation ports.
+
+Upstream-derived portions retain the terms described below. Exact source and copied-file hashes are recorded in the
+shared repositories' dependency records.
 
 | Component | Revision/version | License | Retained notice |
 | --- | --- | --- | --- |
