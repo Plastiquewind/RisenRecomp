@@ -45,4 +45,4 @@ body:
     attributes:
       label: Port version
       description: Optional. Shown in the launcher's About page.
-      placeholder: 0.1.2
+      placeholder: 0.1.0
