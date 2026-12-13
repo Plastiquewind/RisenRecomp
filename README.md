@@ -235,8 +235,8 @@ cutscene, sound and both input paths. The shared repositories' own checks live w
 The port is licensed under the GNU General Public License, version 3 or (at your option) any later version; see
 `LICENSE`. Its core, the 64-bit host that runs the lifted x86-64 code on Android and the 64-bit lifting tools, was
 written for this port. Other parts come from [phys-winner](https://github.com/phys-winner)'s ports (GPL-3.0), by way
-of the shared repositories made from their
-[Unreal Tournament 3 port](https://github.com/phys-winner/pc_decomp_ut3) and the [Batman: Arkham City port](https://github.com/Plastiquewind/BatmanArkhamCityRecomp):
+of the shared repositories made from our [Batman: Arkham City port](https://github.com/Plastiquewind/BatmanArkhamCityRecomp),
+which was built on their [Unreal Tournament 3 port](https://github.com/phys-winner/pc_decomp_ut3):
 - the OpenGL ES renderer's Direct3D 9 (`d3d9_*.c` in `ext/android-win32-d3d9-host`), from their Heroes of Might and
   Magic V port;
 - the launcher, and the reader that plays the game from a stored ZIP (`zipmount.c`), from their launcher base;
