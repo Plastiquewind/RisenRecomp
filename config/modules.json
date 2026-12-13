@@ -8,7 +8,9 @@
       "hle_base": "0xe5e30000",
       "exe": true,
       "path": "bin\\Risen.exe",
-      "rebased_sha256": "a0c0e1a69c711d41971696506c80243fc29799b8570b642789e6be0f50122f89"
+      "rebased_sha256": "a0c0e1a69c711d41971696506c80243fc29799b8570b642789e6be0f50122f89",
+      "size": 1051648,
+      "crc32": "d8a7ba59"
     },
     {
       "name": "sharedbase",
@@ -18,7 +20,9 @@
       "hle_base": "0xe5e40000",
       "exe": false,
       "path": "bin\\SharedBase.dll",
-      "rebased_sha256": "5cb9ad0943eab9a3e519619623a2242431488c8883fc3a864c3a8f4b9f24a5fc"
+      "rebased_sha256": "5cb9ad0943eab9a3e519619623a2242431488c8883fc3a864c3a8f4b9f24a5fc",
+      "size": 1251328,
+      "crc32": "1a3dadf5"
     },
     {
       "name": "ffcore",
@@ -28,7 +32,9 @@
       "hle_base": "0xe5e50000",
       "exe": false,
       "path": "bin\\FFCore.dll",
-      "rebased_sha256": "92b9a042c0cc2387abd30bb4d09e09fd38f7eef64337dad0162a069f97cdd33b"
+      "rebased_sha256": "92b9a042c0cc2387abd30bb4d09e09fd38f7eef64337dad0162a069f97cdd33b",
+      "size": 150528,
+      "crc32": "41d6397d"
     },
     {
       "name": "ffc",
@@ -38,7 +44,9 @@
       "hle_base": "0xe5e60000",
       "exe": false,
       "path": "bin\\FFC.dll",
-      "rebased_sha256": "5cb89befbc331f0a73bdae53e446c9ab24329166cb638820a32b50288e2e092e"
+      "rebased_sha256": "5cb89befbc331f0a73bdae53e446c9ab24329166cb638820a32b50288e2e092e",
+      "size": 439808,
+      "crc32": "aa5b2ef8"
     },
     {
       "name": "filesystem2",
@@ -48,7 +56,9 @@
       "hle_base": "0xe5e70000",
       "exe": false,
       "path": "bin\\FileSystem2.dll",
-      "rebased_sha256": "d0e4aad4c6f424e83c6dbe9e91a9f0f82ccd1f338a6a2e3606279ddf193f895a"
+      "rebased_sha256": "d0e4aad4c6f424e83c6dbe9e91a9f0f82ccd1f338a6a2e3606279ddf193f895a",
+      "size": 362496,
+      "crc32": "f7940677"
     },
     {
       "name": "engine",
@@ -58,7 +68,9 @@
       "hle_base": "0xe5e80000",
       "exe": false,
       "path": "bin\\Engine.dll",
-      "rebased_sha256": "b4be4d2fc512c3fed4b75130ef264585a699cd3ab0284a3b0d35e995f5ded1f9"
+      "rebased_sha256": "b4be4d2fc512c3fed4b75130ef264585a699cd3ab0284a3b0d35e995f5ded1f9",
+      "size": 13641216,
+      "crc32": "7afbaf6c"
     },
     {
       "name": "game",
@@ -68,7 +80,9 @@
       "hle_base": "0xe5e90000",
       "exe": false,
       "path": "bin\\Game.dll",
-      "rebased_sha256": "a8a2096ff50b451d11ef0eeba5cce1a9a59c48bab1c32037ae7ef86fbe13add3"
+      "rebased_sha256": "a8a2096ff50b451d11ef0eeba5cce1a9a59c48bab1c32037ae7ef86fbe13add3",
+      "size": 19875328,
+      "crc32": "22ba78fe"
     },
     {
       "name": "script",
@@ -78,7 +92,9 @@
       "hle_base": "0xe5ea0000",
       "exe": false,
       "path": "bin\\Script.dll",
-      "rebased_sha256": "f53da55d818175be0afbb8e271f84ae83e4c1dd2dfa46f1d23de9246d2896c83"
+      "rebased_sha256": "f53da55d818175be0afbb8e271f84ae83e4c1dd2dfa46f1d23de9246d2896c83",
+      "size": 4635648,
+      "crc32": "c7899a6b"
     },
     {
       "name": "gui2",
@@ -88,7 +104,9 @@
       "hle_base": "0xe5eb0000",
       "exe": false,
       "path": "bin\\GUI2.dll",
-      "rebased_sha256": "1f495964f89d188509f85e9e4c09a14ac50944a2a8c9b257fce0f8444ec39208"
+      "rebased_sha256": "1f495964f89d188509f85e9e4c09a14ac50944a2a8c9b257fce0f8444ec39208",
+      "size": 309760,
+      "crc32": "a7f91b40"
     },
     {
       "name": "importer",
@@ -98,7 +116,9 @@
       "hle_base": "0xe5ec0000",
       "exe": false,
       "path": "bin\\Importer.dll",
-      "rebased_sha256": "1f2560fc3789eeab8988425bd59d5dffb8eb16d303c7e5fc4245c9c8599066c2"
+      "rebased_sha256": "1f2560fc3789eeab8988425bd59d5dffb8eb16d303c7e5fc4245c9c8599066c2",
+      "size": 1246208,
+      "crc32": "791ad86b"
     },
     {
       "name": "music",
@@ -108,7 +128,9 @@
       "hle_base": "0xe5ed0000",
       "exe": false,
       "path": "bin\\Music.dll",
-      "rebased_sha256": "67d822e6e872d6b69a461e573a69f35c1fb30cfa600a48b5a597936f8ab3c34c"
+      "rebased_sha256": "67d822e6e872d6b69a461e573a69f35c1fb30cfa600a48b5a597936f8ab3c34c",
+      "size": 75776,
+      "crc32": "290acbbf"
     },
     {
       "name": "script-game",
@@ -118,7 +140,9 @@
       "hle_base": "0xe5ee0000",
       "exe": false,
       "path": "bin\\scripts\\Script_Game.dll",
-      "rebased_sha256": "c7714be67ec550dc541b8936cc2248032a5a1afcac24c7e3e803dcfc73abbcbf"
+      "rebased_sha256": "c7714be67ec550dc541b8936cc2248032a5a1afcac24c7e3e803dcfc73abbcbf",
+      "size": 3014656,
+      "crc32": "64745201"
     },
     {
       "name": "binkw64",
@@ -128,7 +152,9 @@
       "hle_base": "0xe5ef0000",
       "exe": false,
       "path": "bin\\binkw64.dll",
-      "rebased_sha256": "4f082bd314f559aab798e923a583deb5ec5ba8501c6097017787dedfbe1cabc0"
+      "rebased_sha256": "4f082bd314f559aab798e923a583deb5ec5ba8501c6097017787dedfbe1cabc0",
+      "size": 277712,
+      "crc32": "eed39ffa"
     },
     {
       "name": "fmod",
@@ -138,7 +164,9 @@
       "hle_base": "0xe5f00000",
       "exe": false,
       "path": "bin\\fmod.dll",
-      "rebased_sha256": "5e5a79bda6f42be8556f2ef0262030d3de023a9c747a25d6026dd39037d3faea"
+      "rebased_sha256": "5e5a79bda6f42be8556f2ef0262030d3de023a9c747a25d6026dd39037d3faea",
+      "size": 1842688,
+      "crc32": "97abfe30"
     }
   ]
 }
