@@ -71,6 +71,7 @@ public final class GameWatchActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        GameActivity.fadeIn(this);
         if (state != null) {
             started = state.getLong("started");
             returned = state.getBoolean("returned");

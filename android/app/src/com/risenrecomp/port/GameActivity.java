@@ -57,6 +57,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        fadeIn(this);
         /* The launcher's crash monitor (port.json: crash_monitor): GameWatchActivity, in a second process that stays
            for the whole game, starts the game and shows the reason after a crash. Off, the game starts here. */
         if (!getIntent().getBooleanExtra(GameWatchActivity.EXTRA_WATCHED, false) && GameWatchActivity.wanted(this)) {
@@ -165,6 +166,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     /** The game's state twice a second: Integer.MAX_VALUE once a frame was shown, MIN_VALUE while it runs
      *  without one, else its exit code. */
+    /** Opens with a cross-fade instead of the system's slide: the launcher's backdrop is the loading screen
+     *  blurred on the same canvas, so Play looks like the blur lifting off the picture. */
+    @SuppressWarnings("deprecation")
+    static void fadeIn(android.app.Activity activity) {
+        if (android.os.Build.VERSION.SDK_INT >= 34)
+            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_OPEN,
+                android.R.anim.fade_in, android.R.anim.fade_out);
+        else activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+    }
+
     private final Runnable progress = new Runnable() {
         @Override public void run() {
             int result = nativeStatus();

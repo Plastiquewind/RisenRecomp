@@ -2,7 +2,7 @@
 
     python tools/launcher_art.py backdrop|splash OUT.jpg     (tools/game_build.py uses these and splash_from)
 
-backdrop: the port's loading screen, blurred and darkened, when one is given; else a dark bronze sky, embers and a
+backdrop: the port's loading screen, blurred and darkened on the same canvas (so both crop alike), when one is given; else a dark bronze sky, embers and a
           ridge drawn here.
 splash:   the logo of the installed game's bin/splash.bmp, cut from its flat grey and set on a dark bronze gradient.
           The bitmap is read from the player's own installation and the result goes into the APK's resources only.
@@ -113,9 +113,12 @@ def backdrop(target, source=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     source = Path(source) if source is not None else None
     if source is not None and source.is_file():
-        image = _cover(Image.open(source).convert("RGB"))
-        image = image.resize((WIDTH // 4, HEIGHT // 4), Image.LANCZOS).filter(ImageFilter.GaussianBlur(9))
-        image = image.resize((WIDTH, HEIGHT), Image.BICUBIC)
+        # Same canvas as the source (the loading screen's 21:9), so the launcher's centre-crop frames the picture
+        # exactly as the game's splash does: pressing Play looks like the blur lifting off the same image.
+        image = Image.open(source).convert("RGB")
+        size = image.size
+        image = image.resize((size[0] // 4, size[1] // 4), Image.LANCZOS).filter(ImageFilter.GaussianBlur(9))
+        image = image.resize(size, Image.BICUBIC)
         image = Image.blend(image, Image.new("RGB", image.size, (9, 10, 18)), 0.30)
         _grain(image, 0.06).save(target, quality=82)
         return
