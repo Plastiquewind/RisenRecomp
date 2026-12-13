@@ -1,6 +1,7 @@
 package com.risenrecomp.port;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.view.Gravity;
@@ -18,6 +19,7 @@ import java.io.File;
 import java.io.IOException;
 
 import com.risenrecomp.port.launcher.Launch;
+import port.app.CrashReport;
 import port.app.FpsCounter;
 import port.app.FpsOverlay;
 import port.app.SystemInfo;
@@ -51,8 +53,33 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private boolean surfaceReady, started;
     private int displayWidth, displayHeight;
 
+    private static boolean crashHandlerInstalled;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        /* The launcher's crash monitor (port.json: crash_monitor): GameWatchActivity, in a second process that stays
+           for the whole game, starts the game and shows the reason after a crash. Off, the game starts here. */
+        if (!getIntent().getBooleanExtra(GameWatchActivity.EXTRA_WATCHED, false) && GameWatchActivity.wanted(this)) {
+            Intent watch = new Intent(this, GameWatchActivity.class);
+            if (getIntent().getExtras() != null) watch.putExtras(getIntent().getExtras());
+            startActivity(watch);
+            finish();
+            return;
+        }
+        setResult(RESULT_OK);
+        if (!crashHandlerInstalled) {   /* a Java crash leaves its reason where the crash monitor reads it */
+            Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+            File crashFile = new File(getExternalFilesDir(null), "userdata/" + PortConfig.CRASH_FILE);
+            Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                try {
+                    java.io.StringWriter text = new java.io.StringWriter();
+                    error.printStackTrace(new java.io.PrintWriter(text));
+                    CrashReport.write(crashFile, "Java crash on " + thread.getName() + ":\n" + text);
+                } catch (Throwable storageError) { android.util.Log.e(PortConfig.LOG_TAG, "Java crash journal", storageError); }
+                if (previous != null) previous.uncaughtException(thread, error);
+            });
+            crashHandlerInstalled = true;
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         root = new FrameLayout(this);
         SurfaceView surface = new SurfaceView(this);
@@ -120,6 +147,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (error == 0) error = nativeStart(userdata.getAbsolutePath(), renderer, false, displayWidth, displayHeight, 0);
         if (error != 0) { refuse("Could not start the game thread: " + error); return; }
         started = true;
+        padConnectedChanged();
 
         if (touchPad != null) touchPad.start();
         if (launch != null) launch.starting();
@@ -149,6 +177,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
                 if (launch != null) launch.firstFrame(root);
             } else if (result != Integer.MIN_VALUE) {
+                if (result != 0 && getIntent().getBooleanExtra(GameWatchActivity.EXTRA_WATCHED, false)) {
+                    /* The crash monitor shows the report; without it the message below stays. */
+                    setResult(RESULT_FIRST_USER, new Intent().putExtra(GameWatchActivity.EXTRA_EXIT_CODE, result));
+                    finish();
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                    return;
+                }
                 if (launch != null) launch.exited(result);
                 removeSplash();
                 status.setText("The game stopped: code " + result + ". Log: userdata/" + PortConfig.LOG_FILE);
@@ -186,18 +221,39 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         new android.hardware.input.InputManager.InputDeviceListener() {
             @Override public void onInputDeviceAdded(int id) {
                 if (touchPad != null) touchPad.deviceAdded(id);
+                padConnectedChanged();
             }
             @Override public void onInputDeviceChanged(int id) { }
             @Override public void onInputDeviceRemoved(int id) {
                 if (touchPad != null) touchPad.deviceRemoved(id);
+                padConnectedChanged();
             }
         };
+
+    /* Windows reports a connected controller from the start, before any button is pressed: the game may look for one
+       once, early (it does when the opening videos are skipped, as nobody presses a button to skip them). */
+    private static boolean gamepadConnected() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && !device.isVirtual() && isGamepad(device.getSources())) return true;
+        }
+        return false;
+    }
+
+    private void padConnectedChanged() {
+        boolean connected = gamepadConnected();
+        if (connected == padSeen) return;
+        padSeen = connected;
+        if (!connected) { padButtons = padLeftTrigger = padRightTrigger = padLx = padLy = padRx = padRy = 0; }
+        sendPad();
+    }
 
     @Override protected void onResume() {
         super.onResume();
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE))
             .registerInputDeviceListener(gamepads, handler);
         nativePause(false);
+        if (started) padConnectedChanged();
         if (fpsOverlay != null) fpsOverlay.start();
 
         if (touchPad != null && started) touchPad.start();

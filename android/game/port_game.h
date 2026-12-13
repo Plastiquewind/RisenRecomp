@@ -41,6 +41,10 @@
  * slept about a fifth of its time waiting. On the beach (Low preset, 960x540, 60 s runs) 5000 gave 51.4 and 51.7 fps
  * against 50.9 and 50.2, with no difference in temperature. */
 #define PORT_HOST64_LOCK_SPIN 5000
+/* The launcher's "Skip the opening videos": Engine.dll reads the startup logo movies, one per line, from
+ * data\extern\videos\logo.ini and plays none when the file cannot be opened (the reader at 0x1904C68B0 skips the
+ * list). The story intro (Intro.bik, <language>_Intro.bik) is not in it and still plays on a new game. */
+#define PORT_HOST64_INTRO_FILES "logo.ini"
 
 /* ------------------------------------------------------------- tables */
 /* System DLLs the host answers itself besides its own list (pe.c): no file is looked for. */

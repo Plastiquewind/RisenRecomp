@@ -11,6 +11,10 @@
       android:extractNativeLibs="true"
       android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
     <!-- launcher:application -->
+    <!-- The crash monitor (port.json: crash_monitor): a second process that starts the game and outlives it. -->
+    <activity android:name=".GameWatchActivity" android:exported="false" android:process=":crash"
+        android:screenOrientation="sensorLandscape" android:launchMode="singleTask"
+        android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|uiMode" />
     <!-- The launcher is the home-screen entry; exported for am start from tools. -->
     <activity android:name=".GameActivity" android:exported="true" android:screenOrientation="sensorLandscape"
         android:windowSoftInputMode="adjustNothing"
