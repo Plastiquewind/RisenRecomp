@@ -5,6 +5,10 @@ Native Android ARM64 port of **Risen** (PC, Steam), built by statically recompil
 Win32 / Direct3D 9 compatibility host. Direct3D 9 runs on Vulkan through DXVK, on the device's driver or a bundled
 Mesa Turnip, or on OpenGL ES 3.2 through the host's own renderer. No x86 emulator runs on the phone.
 
+> **The original port.** This repository is the original Risen Android port, and its official builds are published
+> only on its [Releases](https://github.com/Plastiquewind/RisenRecomp/releases) page. Builds from forks are made and
+> supported by their authors, not by this project.
+
 > **Work in progress.** The port is under active development. Expect bugs, missing pieces and changes between
 > builds.
 
