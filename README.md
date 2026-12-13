@@ -3,7 +3,7 @@
 Native Android ARM64 port of **Risen** (PC, Steam), built by statically recompiling the original 64-bit x86-64
 `Risen.exe` and the DLLs it loads to C, compiling that C for AArch64 with the Android NDK, and supplying an Android
 Win32 / Direct3D 9 compatibility host. Direct3D 9 runs on Vulkan through DXVK, on the device's driver or a bundled
-Mesa Turnip. No x86 emulator runs on the phone.
+Mesa Turnip, or on OpenGL ES 3.2 through the host's own renderer. No x86 emulator runs on the phone.
 
 > **Work in progress.** The port is under active development. Expect bugs, missing pieces and changes between
 > builds.
@@ -26,12 +26,12 @@ The port runs on a device and is under development. Its priorities are:
 3. **Android devices with active cooling.** The game needs sustained CPU and GPU performance; handhelds with a fan
    hold it, passively cooled phones throttle.
 
-Everything else is secondary: other GPUs and drivers (the system Vulkan driver), touch-only play, and phones without
-active cooling. These may work, but get less attention and testing.
+Everything else is secondary: other GPUs and drivers (the system Vulkan driver, the OpenGL ES renderer), touch-only
+play, and phones without active cooling. These may work, but get less attention and testing.
 
 Tested on a Retroid Pocket 5 (Snapdragon 865, Adreno 650, active cooling). Menus, a new game, gameplay, Bink
-movies, FMOD sound, saves with thumbnails and a physical controller work. The on-screen pad is new and has not run on
-a device yet.
+movies, FMOD sound, saves with thumbnails and a physical controller work, with DXVK on Turnip and with OpenGL ES.
+The on-screen pad is new and has not run on a device yet.
 
 ## Requirements
 
@@ -143,7 +143,13 @@ To publish a release:
    deletes the saves.)
 2. Copy the `bin` and `data` folders of the Steam installation to the device, for example to `/sdcard/Risen/game`,
    or pack them into a ZIP. In the launcher choose **Folder…** or **ZIP archive…** on the **Game** page.
-3. **Play**. The game's settings, saves and logs are in `Android/data/com.risenrecomp.port/files/userdata`
+3. **Choose a renderer** on the **Display & graphics** page:
+   - **DXVK (Turnip)**: DXVK on the bundled Mesa Turnip driver, for Adreno 6xx/7xx. The default where it runs, and
+     the fastest.
+   - **DXVK (Vulkan)**: DXVK on the device's own Vulkan driver, which needs Vulkan 1.3 and DXT (BC) textures.
+   - **OpenGL ES**: the host's Direct3D 9 on OpenGL ES 3.2, for devices where neither DXVK choice runs. It works on
+     any GPU, but is slower than DXVK and shows some small rendering artifacts.
+4. **Play**. The game's settings, saves and logs are in `Android/data/com.risenrecomp.port/files/userdata`
    (`risen.log`; `risen-crash.txt` after a crash). An empty file named `verbose` in that folder turns on the host's
    verbose log.
 
@@ -177,7 +183,7 @@ cutscene, sound and both input paths. The shared repositories' own checks live w
 | `android/app` | The game activity, the on-screen pad and icons; manifest and resources |
 | `android/port.json` | The launcher's description of the port: renderers, game parts, options, update repository |
 | `tools` | This game's tools: the per-module lift driver (`lift_module.py`), the APK build hook (`game_build.py`), the launcher art and the toolchain smoke test |
-| `ext/android-win32-d3d9-host` | The Win32 / Direct3D 9 host, its 64-bit runtime and the generic shims (git submodule) |
+| `ext/android-win32-d3d9-host` | The Win32 / Direct3D 9 host, its 64-bit runtime, the generic shims and the Direct3D 9 on OpenGL ES renderer with MojoShader (git submodule) |
 | `ext/x86-recomp-lifter` | The x86-64-to-C lift on pcrecomp (git submodule) |
 | `ext/android-port-native-libs` | DXVK with the port's bridge, Mesa Turnip, vkd3d-shader, built from pinned sources (git submodule) |
 | `ext/android-port-launcher` | The launcher (git submodule) |
