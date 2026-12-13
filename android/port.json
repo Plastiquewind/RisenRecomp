@@ -354,10 +354,10 @@
   },
   "hints": {
     "gameFiles": {
-      "en": "Choose the folder of the installed PC game that contains bin\\Risen.exe.",
-      "ru": "Выберите папку установленной PC-версии игры, в которой есть bin\\Risen.exe.",
-      "de": "Wähle den Ordner des installierten PC-Spiels, der bin\\Risen.exe enthält.",
-      "pl": "Wybierz folder zainstalowanej gry na PC, który zawiera bin\\Risen.exe."
+      "en": "Game data: the installed Steam game's folder, with its bin and data folders, or a ZIP archive of it.",
+      "ru": "Данные игры — папка установленной Steam-версии игры с папками bin и data или ZIP-архив с ней.",
+      "de": "Spieldaten: der Ordner des installierten Steam-Spiels mit seinen Ordnern bin und data oder ein ZIP-Archiv davon.",
+      "pl": "Dane gry: folder zainstalowanej wersji gry ze Steama z folderami bin i data albo jego archiwum ZIP."
     }
   }
 }
