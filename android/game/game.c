@@ -1,6 +1,7 @@
 /* game.c of this port: the definitions port_game.h declares. */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "port_game.h"
 
 /* System DLLs the game imports that the host answers without a file (besides the host's own list in pe.c). */
@@ -24,6 +25,12 @@ const size_t port_game_text_count = 0;
 
 /* The game thread, once a frame: poll the game's state here if the port needs it. */
 void port_game_frame(void) {}
+
+/* Boot defaults for this game. The event-query helper can leave the game's GetData poll spinning forever (a freeze),
+ * so it is off here. setenv with overwrite 0 keeps a value from env.txt, e.g. HOST64_EVENT_LAG=1 to test it. */
+void port_game_boot(void) {
+    setenv("HOST64_EVENT_LAG", "0", 0);
+}
 
 /* PORT_STATE_* bits; the touch pad shows in PORT_STATE_GAMEPLAY. Without a way to tell, report gameplay. */
 int port_game_state(void) { return PORT_STATE_GAMEPLAY; }
