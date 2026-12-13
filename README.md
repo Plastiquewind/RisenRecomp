@@ -46,15 +46,13 @@ holds no prebuilt binaries and needs no Vulkan SDK.
 
 ## Configure
 
-The app icon and the launcher backdrop are found through Steam's library folders; the SDK through `ANDROID_SDK_ROOT`
-and the JDK through `JAVA_HOME`. When something lives elsewhere, copy `local.example.json` to `local.json` (gitignored)
-and set it there.
+The APK build finds the game's installation through `RISEN_GAME_DIR`, `game_dir` in `local.json`, or else Steam's
+library folders; the SDK through `ANDROID_SDK_ROOT` and the JDK through `JAVA_HOME`. When something lives elsewhere,
+copy `local.example.json` to `local.json` (gitignored) and set it there.
 
 The lifting tools read the installation from `RISEN_DIR` (by default
-`C:\Program Files (x86)\Steam\steamapps\common\Risen`); the app icon is composed from it at build time, from
-`RISEN_GAME_DIR` or `game_dir` in `local.json`. Without
-`android/app/res/drawable-nodpi/game_splash.jpg`, the loading screen is composed from the installation's
-`bin/splash.bmp` instead.
+`C:\Program Files (x86)\Steam\steamapps\common\Risen`). The APK build takes the app icon from it, and, only without
+`android/app/res/drawable-nodpi/game_splash.jpg`, composes the loading screen from its `bin/splash.bmp`.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -100,7 +98,8 @@ $env:JAVA_HOME = "C:\Path\To\JDK"
 
 The app icon comes from the largest icon image of `Risen.exe`, and the loading screen from
 `android/app/res/drawable-nodpi/game_splash.jpg` or, without that image, from the installation's `bin/splash.bmp`;
-the launcher backdrop is derived from the loading screen (`tools/launcher_art.py`).
+the launcher backdrop is that `game_splash.jpg` blurred and darkened, or, without it, a dark backdrop drawn by
+`tools/launcher_art.py` itself (`tools/game_build.py`); the backdrop never comes from the installation.
 
 `build_apk.py` signs with a local debug key (`build/android/debug.keystore`) unless a release key is configured
 (see below). An APK installs as an update only over one signed with the same key.
