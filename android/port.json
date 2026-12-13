@@ -316,6 +316,42 @@
       }
     }
   ],
+  "cleanup": {
+    "categories": [
+      {
+        "id": "installers",
+        "part": "game",
+        "title": {
+          "en": "Steam install scripts and Windows redistributables",
+          "ru": "Сценарии установки Steam и распространяемые пакеты Windows",
+          "de": "Steam-Installationsskripte und Windows-Laufzeitpakete",
+          "pl": "Skrypty instalacyjne Steam i pakiety redystrybucyjne Windows"
+        },
+        "globs": [
+          "*_install.vdf",
+          "installscript.vdf",
+          "redist/",
+          "bin/steam_appid.txt"
+        ]
+      },
+      {
+        "id": "services",
+        "part": "game",
+        "title": {
+          "en": "Steam, Discord and crash-report DLLs and the Windows splash image: the port stands in for them",
+          "ru": "DLL Steam, Discord и отчётов о сбоях и заставка Windows: порт заменяет их собой",
+          "de": "DLLs für Steam, Discord und Absturzberichte und das Windows-Startbild: der Port ersetzt sie",
+          "pl": "Biblioteki DLL Steam, Discorda i raportów o awariach oraz obraz startowy Windows: port je zastępuje"
+        },
+        "globs": [
+          "bin/steam_api64.dll",
+          "bin/discord_game_sdk.dll",
+          "bin/sentry.dll",
+          "bin/splash.bmp"
+        ]
+      }
+    ]
+  },
   "hints": {
     "gameFiles": {
       "en": "Choose the folder of the installed PC game that contains bin\\Risen.exe.",

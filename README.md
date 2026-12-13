@@ -168,6 +168,10 @@ Besides the game files and the renderer, the launcher offers:
 - **On-screen controls** and their opacity (Controls); see below.
 - **Crash monitor** (Diagnostics): off by default. With it on, the game is started from a second process that stays
   behind and, when the game stops unexpectedly, shows why from `risen-crash.txt`, ready to be attached to an issue.
+- **Remove files the game does not use…** (Storage, on the Game page): deletes what the port never reads from the
+  game folder, after showing the count and size: the Steam install script and any `redist` folder, `steam_appid.txt`,
+  the Steam, Discord and crash-report DLLs the port stands in for, and the Windows splash image. The game's data, its
+  other DLLs and `Risen.exe` stay.
 - **Language** (About): the launcher's texts in English, Russian, German or Polish (the system's language by
   default). The game's own language is the one of the installation you copied.
 
