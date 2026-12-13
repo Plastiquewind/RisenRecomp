@@ -1,6 +1,4 @@
-/* port_game.h of this port: fill in every TODO.
- *
- * What the generic host (android-win32-d3d9-host/host) needs to know about the game it runs. The host includes it as
+/* What the generic host (android-win32-d3d9-host/host) needs to know about the game it runs. The host includes it as
  * "port_game.h"; the definitions it declares live in the game layer's C files (template/game.c). */
 #ifndef PORT_GAME_H
 #define PORT_GAME_H
@@ -19,9 +17,9 @@
 
 /* ------------------------------------------------------- guest layout */
 /* The installation directory as the guest sees it, the executable's folder below it and its name.
- * The installation directory as the guest sees it, the executable's folder below it and its name. The executable's
- * folder and name come from the Steam install; the root is where the game's files are expected on the guest. */
-#define PORT_GAME_ROOT "C:\\Games\\Risen"                   /* TODO: verify install folder */
+ * The executable's folder and name come from the Steam install; the root is where the game's files are expected
+ * on the guest (the launcher maps the player's own folder here). */
+#define PORT_GAME_ROOT "C:\\Games\\Risen"
 #define PORT_GAME_BIN "bin"                                 /* the Steam install's executable folder */
 #define PORT_GAME_EXE "Risen.exe"                           /* the Steam build is 64-bit */
 #define PORT_GAME_EXE_PATH PORT_GAME_ROOT "\\" PORT_GAME_BIN "\\" PORT_GAME_EXE
@@ -34,7 +32,7 @@
 #define PORT_GAME_STORAGE "/sdcard/Risen"
 
 /* ---------------------------------------------------------- platform */
-#define PORT_STEAM_APP_ID 0u                                /* TODO: the Steam app id, 0 without Steam */
+#define PORT_STEAM_APP_ID 0u                                /* no Steam app id yet: 0 without Steam */
 /* Stack of guest threads. Large lifted bodies compiled without optimisation need more. */
 #define PORT_HOST_STACK_SIZE (64u << 20)
 /* 1: Turnip renders in sysmem unless the player's turnip-flags.txt says "gmem". */

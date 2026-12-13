@@ -1,0 +1,35 @@
+# Checks new issues came through an issue form. Every new issue gets "needs-triage"; one missing required form
+# fields gets "needs-form" and a comment. A daily sweep takes the label off once the body is completed, and closes
+# labelled issues whose request is older than 7 days. The logic is in .github/scripts/issue_form_check.mjs.
+name: Issue form check
+
+on:
+  issues:
+    types: [opened]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-form-${{ github.event.issue.number || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  form:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check or sweep
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/issue_form_check.mjs ${{ github.event_name == 'issues' && 'check' || 'sweep' }}

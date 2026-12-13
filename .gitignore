@@ -20,3 +20,6 @@ __pycache__/
 *.class
 *.dex
 *.log
+
+# Local tool state.
+.serena/

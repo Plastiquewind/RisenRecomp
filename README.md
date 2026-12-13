@@ -1,0 +1,203 @@
+# Risen for Android
+
+Native Android ARM64 port of **Risen** (PC, Steam), built by statically recompiling the original 64-bit x86-64
+`Risen.exe` and the DLLs it loads to C, compiling that C for AArch64 with the Android NDK, and supplying an Android
+Win32 / Direct3D 9 compatibility host. Direct3D 9 runs on Vulkan through DXVK, on the device's driver or a bundled
+Mesa Turnip. No x86 emulator runs on the phone.
+
+> **Work in progress.** The port is under active development. Expect bugs, missing pieces and changes between
+> builds.
+
+**Bring your own game.** The port needs the files of the **Steam version** of Risen (Steam app id 40300). This
+repository contains the port, its build tools and pinned dependencies. Original executables, DLLs, game assets,
+the analysis of the game's code and the C generated from it are not part of it; every input is checked against the
+SHA-256 of the Steam build recorded in `config/modules.json`.
+
+This is an unofficial fan project, not affiliated with or endorsed by Piranha Bytes, Deep Silver or their parent
+companies. The game and its content belong to their respective owners.
+
+## Status and priorities
+
+The port runs on a device and is under development. Its priorities are:
+
+1. **Turnip.** DXVK on Mesa's Turnip driver (Adreno 6xx/7xx) is the renderer the port is built and tuned for.
+2. **A physical controller.** The game is played with a gamepad: a handheld's built-in controls or a connected
+   controller.
+3. **Android devices with active cooling.** The game needs sustained CPU and GPU performance; handhelds with a fan
+   hold it, passively cooled phones throttle.
+
+Everything else is secondary: other GPUs and drivers (the system Vulkan driver), touch-only play, and phones without
+active cooling. These may work, but get less attention and testing.
+
+Tested on a Retroid Pocket 5 (Snapdragon 865, Adreno 650, active cooling). Menus, a new game, gameplay, Bink
+movies, FMOD sound, saves with thumbnails and a physical controller work. The on-screen pad is new and has not run on
+a device yet.
+
+## Requirements
+
+- Windows 10 or 11 (x64) with the Steam version of Risen installed.
+- Python 3.11 or newer with the packages of `requirements.txt`.
+- Android SDK with build-tools 36.0.0, platform android-37 (the newest installed platform works) and NDK
+  27.2.12479018; JDK 17 or newer.
+- Git, and the shared repositories as submodules (`git submodule update --init --recursive`).
+
+The native libraries are built from upstream sources with tools that `fetch_sources.py` downloads; the repository
+holds no prebuilt binaries and needs no Vulkan SDK.
+
+## Configure
+
+The app icon and the launcher backdrop are found through Steam's library folders; the SDK through `ANDROID_SDK_ROOT`
+and the JDK through `JAVA_HOME`. When something lives elsewhere, copy `local.example.json` to `local.json` (gitignored)
+and set it there.
+
+The lifting tools read the installation from `RISEN_DIR` (by default
+`C:\Program Files (x86)\Steam\steamapps\common\Risen`); the app icon is composed from it at build time, from
+`RISEN_GAME_DIR` or `game_dir` in `local.json`. Without
+`android/app/res/drawable-nodpi/game_splash.jpg`, the loading screen is composed from the installation's
+`bin/splash.bmp` instead.
+
+```powershell
+python -m pip install -r requirements.txt
+$env:ANDROID_SDK_ROOT = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+$env:JAVA_HOME = "C:\Path\To\JDK"
+```
+
+## Build the APK
+
+1. **Build the native libraries once** (DXVK with its bridge, vkd3d-shader, Mesa Turnip). The first run downloads a
+   few hundred MB and compiles Mesa, which adds about half an hour; later builds reuse both.
+
+   ```powershell
+   python ext/android-port-native-libs/tools/fetch_sources.py --only dxvk --only host-tools
+   python ext/android-port-native-libs/tools/build_dxvk.py
+   python ext/android-port-native-libs/tools/build_vkd3d.py
+   python ext/android-port-native-libs/tools/fetch_sources.py --only mesa
+   python ext/android-port-native-libs/tools/build_turnip.py
+   ```
+
+2. **Lift the game's images once** (the executable and every DLL it loads; `--list` names them):
+
+   ```powershell
+   foreach ($module in "risen-exe", "sharedbase", "ffcore", "ffc", "filesystem2", "engine", "game", "script",
+                       "gui2", "importer", "music", "script-game", "binkw64", "fmod") {
+       python tools/lift_module.py $module
+   }
+   ```
+
+   It writes `game_pc/` (the rebased images), `analysis/`, `generated/` (the C) and `config/modules.json`, all
+   derived from your copy of the game; `game_pc/`, `analysis/` and `generated/` are gitignored.
+
+3. **Build the library and the APK:**
+
+   ```powershell
+   python ext/android-port-build/tools/build_android64.py
+   python ext/android-port-build/tools/build_apk.py --host64
+   ```
+
+   A full build takes a while: most of it is the lifted sources (the largest translation unit is hundreds of MB of
+   C), which are cached per input, so host-only changes rebuild in a minute or two. The APK lands in
+   `build/apk/risen.apk`.
+
+The app icon comes from the largest icon image of `Risen.exe`, and the loading screen from
+`android/app/res/drawable-nodpi/game_splash.jpg` or, without that image, from the installation's `bin/splash.bmp`;
+the launcher backdrop is derived from the loading screen (`tools/launcher_art.py`).
+
+`build_apk.py` signs with a local debug key (`build/android/debug.keystore`) unless a release key is configured
+(see below). An APK installs as an update only over one signed with the same key.
+
+## Releases and updates
+
+The launcher checks this repository's GitHub releases for a newer version (at most every 6 hours, and on
+**Check for updates**). It reads `update.json` from the latest release, shows the new version with its notes, and
+opens the APK's link in the browser; the player installs it from there.
+
+To publish a release:
+
+1. **Tag the version**: `git tag v0.1.0` (MAJOR.MINOR[.PATCH], optionally `-dev`, `-alpha`, `-beta` or `-rc` with a
+   digit). `build_apk.py` takes the version from a `v*` tag on the checked-out commit (or `--version`) and derives
+   the versionCode from it, so every later version installs over an earlier one: 0.1.0-dev is 10010, 0.1.0-rc1
+   10071, 0.1.0 10099.
+2. **Build with the release key**. Updates install only over an APK signed with the same key, so every release must
+   use the same keystore; keep it, and its password, outside the repository:
+
+   ```powershell
+   $env:PORT_KEYSTORE = "keys\release.jks"                      # or "keystore" in local.json
+   $env:PORT_KEY_ALIAS = "release"                             # or "key_alias" in local.json
+   $env:PORT_KEYSTORE_PASSWORD_FILE = "keys\release.password"  # or "keystore_password_file";
+   python ext/android-port-build/tools/build_apk.py --host64    # or PORT_KEYSTORE_PASSWORD
+   ```
+
+   `keys/` is gitignored; back the keystore and its password up elsewhere too.
+
+   A new keystore: `keytool -genkeypair -keystore keys/release.jks -alias release -keyalg RSA -keysize 4096
+   -validity 10000`. Losing it means no further updates for existing installs.
+3. **Publish a GitHub release** for the tag with the APK attached, not marked as a pre-release (pre-releases are not
+   offered to players). The workflow `.github/workflows/update-manifest.yml` then builds `update.json` from the APKs
+   of all releases and attaches it to the latest one. It needs **Settings → Actions → General → Workflow
+   permissions: Read and write**; the first time, run it by hand (**Actions → Update manifest → Run workflow**).
+
+## Install and supply the game
+
+1. Install the APK (Android 11+, arm64-v8a): `adb install -r --no-incremental build/apk/risen.apk`.
+   (Incremental installs leave copies of earlier versions behind on some devices until a reboot; an uninstall
+   deletes the saves.)
+2. Copy the `bin` and `data` folders of the Steam installation to the device, for example to `/sdcard/Risen/game`,
+   or pack them into a ZIP. In the launcher choose **Folder…** or **ZIP archive…** on the **Game** page.
+3. **Play**. The game's settings, saves and logs are in `Android/data/com.risenrecomp.port/files/userdata`
+   (`risen.log`; `risen-crash.txt` after a crash). An empty file named `verbose` in that folder turns on the host's
+   verbose log.
+
+## Controls
+
+The game runs in controller mode, as Steam launches it for a gamepad.
+
+- **A physical controller** is XInput controller 0. Triggers, sticks, the d-pad, the face and shoulder buttons,
+  Back and Start are mapped; plugging one in hides the on-screen pad.
+- **The on-screen pad** shows whenever no physical gamepad is connected. The left half of the screen is a floating
+  movement stick where the thumb lands; dragging on the right half turns the camera. A/B/X/Y, LB/RB, LT/RT, the
+  d-pad, Back and Start are drawn on top. A tap that is not a button also clicks the mouse at that point, so the
+  game's menus can be used by touch.
+- **On-screen controls opacity** (Controls page) sets how strongly the pad is drawn; it does not hide it.
+- **FPS counter** (Display page) is off by default.
+
+## Checks
+
+```powershell
+python ext/android-port-launcher/tools/launcher.py check --spec android/port.json
+```
+
+A build is a release candidate only after the exact APK has run on a device: launcher, game start, a save, a
+cutscene, sound and both input paths. The shared repositories' own checks live with them under `ext/`.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `android/game` | What the host needs to know about Risen: `port_game.h` (guest paths, executable, log names, Java package), the tables and hooks (`game.c`, `build.json`) and the pinned module list (`config/modules.json`) |
+| `android/app` | The game activity, the on-screen pad and icons; manifest and resources |
+| `android/port.json` | The launcher's description of the port: renderers, game parts, options, update repository |
+| `tools` | This game's tools: the per-module lift driver (`lift_module.py`), the APK build hook (`game_build.py`), the launcher art and the toolchain smoke test |
+| `ext/android-win32-d3d9-host` | The Win32 / Direct3D 9 host, its 64-bit runtime and the generic shims (git submodule) |
+| `ext/x86-recomp-lifter` | The x86-64-to-C lift on pcrecomp (git submodule) |
+| `ext/android-port-native-libs` | DXVK with the port's bridge, Mesa Turnip, vkd3d-shader, built from pinned sources (git submodule) |
+| `ext/android-port-launcher` | The launcher (git submodule) |
+| `ext/android-port-app` | Shared Java of the game activity: crash journal, game files in a folder or ZIP, FPS overlay, system info (git submodule) |
+| `ext/android-port-build` | The native and APK builders, PE tables and device tools (git submodule) |
+
+## License and credits
+
+The port is licensed under the GNU General Public License, version 3 or (at your option) any later version; see
+`LICENSE`. It is built on [phys-winner](https://github.com/phys-winner)'s
+[Unreal Tournament 3 port](https://github.com/phys-winner/pc_decomp_ut3) (GPL-3.0), whose compatibility host derives
+from their Heroes of Might and Magic V and The Void ports, and uses their launcher base. Third-party components
+keep their own licenses, listed with their notices in `THIRD_PARTY_NOTICES.md`: pcrecomp, MojoShader, dlmalloc,
+DXVK, vkd3d-shader, libadrenotools and Mesa Turnip, among others.
+
+Many thanks to phys-winner, the author of the [BioShock port](https://github.com/phys-winner/pc_decomp_bs1),
+for the references and the inspiration.
+
+The loading screen `android/app/res/drawable-nodpi/game_splash.jpg` is the header image of gameblur's
+[editorial on Risen](https://gameblur.net/editorial/risen-is-at-its-best-when-youre-breaking-it/) (Andrew Logue,
+6 February 2023). It is not covered by the GPL and Risen's imagery belongs to its rights holders; see
+`THIRD_PARTY_NOTICES.md`. Remove that file and the build composes the loading screen from your own
+`bin/splash.bmp` instead.
