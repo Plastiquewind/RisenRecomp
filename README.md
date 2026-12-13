@@ -30,8 +30,8 @@ Everything else is secondary: other GPUs and drivers (the system Vulkan driver, 
 play, and phones without active cooling. These may work, but get less attention and testing.
 
 Tested on a Retroid Pocket 5 (Snapdragon 865, Adreno 650, active cooling). Menus, a new game, gameplay, Bink
-movies, FMOD sound, saves with thumbnails and a physical controller work, with DXVK on Turnip and with OpenGL ES.
-The on-screen pad is new and has not run on a device yet.
+movies, FMOD sound, saves with thumbnails, a physical controller and the on-screen pad work, with DXVK on Turnip
+and with OpenGL ES.
 
 ## Requirements
 
@@ -179,14 +179,28 @@ The launcher also checks this repository's releases for updates; see below.
 The game runs in controller mode, as Steam launches it for a gamepad.
 
 - **A physical controller** is XInput controller 0, reported to the game from the start, as on Windows. Triggers,
-  sticks, the d-pad, the face and shoulder buttons, Back and Start are mapped.
-- **The on-screen pad** is drawn over the game. The left half of the screen is a floating movement stick where the
-  thumb lands; dragging on the right half turns the camera. A/B/X/Y, LB/RB, LT/RT, the d-pad, Back and Start are
-  drawn on top. A tap that is not a button also clicks the mouse at that point, so the game's menus can be used by
-  touch. The arrow button at the bottom centre hides the pad and brings it back.
-- **On-screen controls** (Controls page): *Auto* (the default) hides the pad while a physical gamepad is in use and
-  shows it again when a finger touches the screen; *Always visible* and *Always hidden* fix it.
-  **On-screen controls opacity** sets how strongly it is drawn.
+  sticks and stick clicks, the d-pad, the face and shoulder buttons, Back and Start are mapped.
+- **The on-screen pad** is an Xbox 360 pad drawn over the game, and is controller 0 while it is shown:
+  - The left part of the screen is a floating movement stick that starts where the thumb lands and follows it past
+    its rim; dragging anywhere else turns the camera, faster the faster the finger moves.
+  - A/B/X/Y sit at the bottom right, the d-pad on the left, LT above LB and RT above RB in the top corners, Back and
+    Start at the top centre, and the stick clicks LS and RS along the bottom edge. Buttons answer with a short
+    vibration.
+  - A quick tap that is not on a button also clicks the mouse at that point, so the game's menus can be used by
+    touch.
+  - The small arrow button at the bottom centre folds the pad away and brings it back. While it is folded, touches
+    other than that button do nothing.
+- **On-screen controls** (Controls page) chooses when the pad is shown:
+  - *Auto* (the default): shown while no physical gamepad is connected. Connecting one, or pressing any of its
+    buttons, hides the pad; disconnecting the last one shows it again.
+  - *Always visible*: the pad stays, and it is controller 0 even when a physical gamepad is connected, so that
+    gamepad's input is not used.
+  - *Always hidden*: no pad.
+
+  Whenever the pad is hidden, the touchscreen is a mouse: one finger moves the pointer, and touching holds the left
+  button.
+- **On-screen controls opacity** (Controls page) sets how strongly the pad is drawn, from 10 to 100 percent
+  (60 by default).
 
 ## Checks
 
