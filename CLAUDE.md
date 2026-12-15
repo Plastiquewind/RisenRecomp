@@ -31,6 +31,12 @@ git submodules (clone with `--recursive`), each with its own `CLAUDE.md`:
 The android-port-devkit plugin has procedures for this work (`analyze-and-lift` with its 64-bit path, `device-loop`,
 `triage-crash`, `relift-function`, `implement-win32-api`, `perf-profile`, `release`, `try-changes`).
 
+At the start of port work, load the devkit's `orchestrate` skill and follow it: it says which model each phase
+needs (Opus for a first lift and first device run and for crashes the usual causes do not explain, Sonnet for routine
+work) and which of the plugin's subagents (`port-scout`, `device-runner`, `port-builder`, `perf-runner`,
+`crash-analyst`, `change-reviewer`) takes which piece. A skill cannot change the session's own model: when the phase
+needs a stronger one, say so and let the user switch.
+
 ## Build
 
 ```powershell
