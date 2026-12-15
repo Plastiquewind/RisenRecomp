@@ -30,6 +30,9 @@ git submodules (clone with `--recursive`), each with its own `CLAUDE.md`:
 
 The android-port-devkit plugin has procedures for this work (`analyze-and-lift` with its 64-bit path, `device-loop`,
 `triage-crash`, `relift-function`, `implement-win32-api`, `perf-profile`, `release`, `try-changes`).
+`.claude/settings.json` enables it for this repository, so Claude Code offers to install it on the first session
+here; by hand it is `/plugin marketplace add Plastiquewind/android-port-devkit` and
+`/plugin install android-port-devkit@android-port-devkit`.
 
 At the start of port work, load the devkit's `orchestrate` skill and follow it: it says which model each phase
 needs (Opus for a first lift and first device run and for crashes the usual causes do not explain, Sonnet for routine
