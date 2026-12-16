@@ -213,6 +213,44 @@
       }
     },
     {
+      "key": "touch_camera",
+      "page": "controls",
+      "type": "choice",
+      "default": "stick",
+      "title": {
+        "en": "On-screen camera control",
+        "ru": "Управление камерой на экране",
+        "de": "Kamerasteuerung auf dem Bildschirm",
+        "pl": "Sterowanie kamerą na ekranie"
+      },
+      "hint": {
+        "en": "How a finger on the right side of the screen turns the camera: a virtual right stick where it lands, or swipes that turn the view as far as the finger moves.",
+        "ru": "Как палец в правой части экрана поворачивает камеру: виртуальный правый стик там, где он коснулся, или свайпы, которые поворачивают вид вслед за пальцем.",
+        "de": "Wie ein Finger auf der rechten Bildschirmseite die Kamera dreht: ein virtueller rechter Stick, wo er aufsetzt, oder Wischen, das die Ansicht so weit dreht, wie sich der Finger bewegt.",
+        "pl": "Jak palec po prawej stronie ekranu obraca kamerę: wirtualna prawa gałka tam, gdzie dotknie, lub przesunięcia, które obracają widok tak daleko, jak przesuwa się palec."
+      },
+      "choices": [
+        {
+          "value": "stick",
+          "title": {
+            "en": "Virtual right stick",
+            "ru": "Виртуальный правый стик",
+            "de": "Virtueller rechter Stick",
+            "pl": "Wirtualna prawa gałka"
+          }
+        },
+        {
+          "value": "swipe",
+          "title": {
+            "en": "Swipes",
+            "ru": "Свайпы",
+            "de": "Wischen",
+            "pl": "Przesunięcia"
+          }
+        }
+      ]
+    },
+    {
       "key": "fps_counter",
       "page": "display",
       "type": "choice",
@@ -231,6 +269,15 @@
             "ru": "Выкл.",
             "de": "Aus",
             "pl": "Wył."
+          }
+        },
+        {
+          "value": "3",
+          "title": {
+            "en": "Frame rate only",
+            "ru": "Только частота кадров",
+            "de": "Nur Bildrate",
+            "pl": "Tylko liczba klatek"
           }
         },
         {
