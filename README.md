@@ -30,8 +30,15 @@ The port runs on a device and is under development. Its priorities are:
 3. **Android devices with active cooling.** The game needs sustained CPU and GPU performance; handhelds with a fan
    hold it, passively cooled phones throttle.
 
-Everything else is secondary: other GPUs and drivers (the system Vulkan driver, the OpenGL ES renderer), touch-only
+Everything else is secondary: other drivers on Adreno (the system Vulkan driver, the OpenGL ES renderer), touch-only
 play, and phones without active cooling. These may work, but get less attention and testing.
+
+**Only Adreno GPUs are supported.** Devices with any other GPU (ARM Mali or Immortalis, Samsung Xclipse, Imagination
+PowerVR and others; this includes most Exynos, MediaTek and Google Tensor devices) may run the port, but problems on
+them are not investigated or fixed, and bug reports from them are closed. The launcher says so once, before the first
+start. Pull requests that fix something on another GPU are considered, but the maintainer has no way to check that
+they work: such a pull request must not change anything on Adreno, must include evidence from the contributor's own
+device (device, GPU, driver version, before and after), and may break again in a later release without notice.
 
 Tested on a Retroid Pocket 5 (Snapdragon 865, Adreno 650, active cooling). Menus, a new game, gameplay, Bink
 movies, FMOD sound, saves with thumbnails, a physical controller and the on-screen pad work, with DXVK on Turnip

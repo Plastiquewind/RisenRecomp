@@ -26,7 +26,7 @@ const FORMS = {
   bug: {
     detect: 'What happens',
     required: ['Existing issues', 'One problem per issue', 'Project priorities', 'What happens', 'Device',
-      'Port version', 'Renderer'],
+      'Port version', 'GPU', 'Renderer'],
   },
   feature: {
     detect: 'Request',
