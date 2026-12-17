@@ -1,5 +1,7 @@
 # Risen for Android
 
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/4134-risen/)
+
 Native Android ARM64 port of **Risen** (PC, Steam), built by statically recompiling the original 64-bit x86-64
 `Risen.exe` and the DLLs it loads to C, compiling that C for AArch64 with the Android NDK, and supplying an Android
 Win32 / Direct3D 9 compatibility host. Direct3D 9 runs on Vulkan through DXVK, on the device's driver or a bundled
@@ -140,7 +142,8 @@ To publish a release:
    `keys/` is gitignored; back the keystore and its password up elsewhere too.
 
    A new keystore: `keytool -genkeypair -keystore keys/release.jks -alias release -keyalg RSA -keysize 4096
-   -validity 10000`. Losing it means no further updates for existing installs.
+-validity 10000`. Losing it means no further updates for existing installs.
+
 3. **Publish a GitHub release** for the tag with the APK attached, not marked as a pre-release (pre-releases are not
    offered to players). The workflow `.github/workflows/update-manifest.yml` then builds `update.json` from the APKs
    of all releases and attaches it to the latest one. It needs **Settings → Actions → General → Workflow
@@ -205,15 +208,16 @@ The game runs in controller mode, as Steam launches it for a gamepad.
   - The small arrow button at the bottom centre folds the pad away and brings it back. While it is folded, touches
     other than that button do nothing.
 - **On-screen controls** (Controls page) chooses when the pad is shown:
-  - *Auto* (the default): shown while no physical gamepad is connected. Connecting one, or pressing any of its
+  - _Auto_ (the default): shown while no physical gamepad is connected. Connecting one, or pressing any of its
     buttons, hides the pad; touching the screen or disconnecting the last gamepad shows it again. The touch that
     brings the pad back does nothing else.
-  - *Always visible*: the pad stays, and it is controller 0 even when a physical gamepad is connected, so that
+  - _Always visible_: the pad stays, and it is controller 0 even when a physical gamepad is connected, so that
     gamepad's input is not used.
-  - *Always hidden*: no pad.
+  - _Always hidden_: no pad.
 
-  With *Always hidden*, the touchscreen is a mouse: one finger moves the pointer, and touching holds the left
+  With _Always hidden_, the touchscreen is a mouse: one finger moves the pointer, and touching holds the left
   button.
+
 - **On-screen controls opacity** (Controls page) sets how strongly the pad is drawn, from 10 to 100 percent
   (60 by default).
 
@@ -228,18 +232,18 @@ cutscene, sound and both input paths. The shared repositories' own checks live w
 
 ## Repository layout
 
-| Path | Contents |
-| --- | --- |
-| `android/game` | What the host needs to know about Risen: `port_game.h` (guest paths, executable, log names, Java package), the tables and hooks (`game.c`, `build.json`) and the pinned module list (`config/modules.json`) |
-| `android/app` | The game activity, the on-screen pad and icons; manifest and resources |
-| `android/port.json` | The launcher's description of the port: renderers, game parts, options, update repository |
-| `tools` | This game's tools: the per-module lift driver (`lift_module.py`), the APK build hook (`game_build.py`), the launcher art and the toolchain smoke test |
-| `ext/android-win32-d3d9-host` | The Win32 / Direct3D 9 host, its 64-bit runtime, the generic shims and the Direct3D 9 on OpenGL ES renderer with MojoShader (git submodule) |
-| `ext/x86-recomp-lifter` | The x86-64-to-C lift on pcrecomp (git submodule) |
-| `ext/android-port-native-libs` | DXVK with the port's bridge, Mesa Turnip, vkd3d-shader, built from pinned sources (git submodule) |
-| `ext/android-port-launcher` | The launcher (git submodule) |
-| `ext/android-port-app` | Shared Java of the game activity: crash journal, game files in a folder or ZIP, FPS overlay, system info (git submodule) |
-| `ext/android-port-build` | The native and APK builders, PE tables and device tools (git submodule) |
+| Path                           | Contents                                                                                                                                                                                                    |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `android/game`                 | What the host needs to know about Risen: `port_game.h` (guest paths, executable, log names, Java package), the tables and hooks (`game.c`, `build.json`) and the pinned module list (`config/modules.json`) |
+| `android/app`                  | The game activity, the on-screen pad and icons; manifest and resources                                                                                                                                      |
+| `android/port.json`            | The launcher's description of the port: renderers, game parts, options, update repository                                                                                                                   |
+| `tools`                        | This game's tools: the per-module lift driver (`lift_module.py`), the APK build hook (`game_build.py`), the launcher art and the toolchain smoke test                                                       |
+| `ext/android-win32-d3d9-host`  | The Win32 / Direct3D 9 host, its 64-bit runtime, the generic shims and the Direct3D 9 on OpenGL ES renderer with MojoShader (git submodule)                                                                 |
+| `ext/x86-recomp-lifter`        | The x86-64-to-C lift on pcrecomp (git submodule)                                                                                                                                                            |
+| `ext/android-port-native-libs` | DXVK with the port's bridge, Mesa Turnip, vkd3d-shader, built from pinned sources (git submodule)                                                                                                           |
+| `ext/android-port-launcher`    | The launcher (git submodule)                                                                                                                                                                                |
+| `ext/android-port-app`         | Shared Java of the game activity: crash journal, game files in a folder or ZIP, FPS overlay, system info (git submodule)                                                                                    |
+| `ext/android-port-build`       | The native and APK builders, PE tables and device tools (git submodule)                                                                                                                                     |
 
 ## License and credits
 
@@ -249,6 +253,7 @@ written for this port. Other parts come from [phys-winner](https://github.com/ph
 of the shared repositories made from the [Batman: Arkham City port](https://github.com/Plastiquewind/BatmanArkhamCityRecomp)
 by this port's author, which was built on phys-winner's
 [Unreal Tournament 3 port](https://github.com/phys-winner/pc_decomp_ut3):
+
 - the OpenGL ES renderer's Direct3D 9 (`d3d9_*.c` in `ext/android-win32-d3d9-host`), from their Heroes of Might and
   Magic V port;
 - the launcher, and the reader that plays the game from a stored ZIP (`zipmount.c`), from their launcher base;
