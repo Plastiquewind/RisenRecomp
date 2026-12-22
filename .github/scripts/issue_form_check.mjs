@@ -2,7 +2,8 @@
 //
 //   node issue_form_check.mjs check    a new issue was opened (GITHUB_EVENT_PATH): label it "needs-triage"; when the
 //                                      body is not a form or a required field is empty, also label it "needs-form"
-//                                      and comment what is missing
+//                                      and comment what is missing; label a bug report from a GPU other than
+//                                      Adreno "gpu-unsupported" (the label only: closing is the maintainer's call)
 //   node issue_form_check.mjs sweep    for open issues labelled "needs-form": take the label off once the body is
 //                                      complete; close with a comment those whose request is older than GRACE_DAYS
 //
@@ -18,6 +19,7 @@ const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const MARKER = '<!-- issue-form-check -->';
 const LABEL_TRIAGE = 'needs-triage';
 const LABEL_FORM = 'needs-form';
+const LABEL_GPU = 'gpu-unsupported';
 const GRACE_DAYS = 7;
 
 // Required fields per form, by the label text GitHub writes as "### <label>" in the issue body.
@@ -64,6 +66,17 @@ export function missingFields(body) {
   const form = detectForm(secs);
   if (!form) return null;
   return FORMS[form].required.filter((heading) => !filled(secs.get(heading)));
+}
+
+// True for a report from a GPU other than Adreno. The GPU line of the pasted diagnostic report decides when it names
+// a GPU ("GPU: Adreno (TM) 740 (Qualcomm); ..."); otherwise the form's GPU field does ("Adreno" or "Other"). The
+// feature form has neither, so a feature request is never labelled.
+export function unsupportedGpu(secs) {
+  const line = /^[ \t]*GPU:(.*)$/m.exec(secs.get('Diagnostic report') ?? '')?.[1] ?? '';
+  // First, because the launcher ends another GPU's line with "not supported by this port (only Adreno)".
+  if (/mali|immortalis|xclipse|powervr|not supported by this port/i.test(line)) return true;
+  if (/adreno/i.test(line)) return false;
+  return secs.get('GPU') === 'Other';
 }
 
 async function api(path, options = {}) {
@@ -127,6 +140,11 @@ async function check() {
     await comment(issue.number, requestText('This report does not match one of the issue forms (bug report or feature request), so it is missing the required fields.'));
     console.log(`#${issue.number}: no form detected; labelled ${LABEL_FORM}`);
     return;
+  }
+
+  if (unsupportedGpu(secs)) {
+    await addLabels(issue.number, [LABEL_GPU]);
+    console.log(`#${issue.number}: GPU other than Adreno; labelled ${LABEL_GPU}`);
   }
 
   const missing = missingFields(issue.body);
