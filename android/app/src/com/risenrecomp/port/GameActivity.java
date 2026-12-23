@@ -17,11 +17,18 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.List;
+import java.util.Map;
 
 import com.risenrecomp.port.launcher.Launch;
 import port.app.CrashReport;
 import port.app.FpsCounter;
 import port.app.FpsOverlay;
+import port.app.MenuOption;
+import port.app.OverlayMenu;
+import port.app.PadLayouts;
 import port.app.SystemInfo;
 import port.app.TouchPad;
 
@@ -37,6 +44,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native int nativeStart(String userdata, String renderer, boolean fixedSeed, int renderWidth, int renderHeight, int executionMode);
     static native int nativeStatus();
     static native void nativePause(boolean paused);
+    /** Stops the game itself, for a menu over it: it stands in its next frame until let go (nativePause only stops
+     *  the sound and the drawing). */
+    static native void nativeHold(boolean hold);
+    /** The frame limit from the next frame on. */
+    static native void nativeFpsLimit(int fps);
     static native void nativeKey(int vk, boolean down);
     static native boolean nativeGamepad(boolean present, int buttons, int leftTrigger, int rightTrigger,
                                         int leftX, int leftY, int rightX, int rightY);
@@ -51,6 +63,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private android.widget.ImageView splash;
     private FpsOverlay fpsOverlay;
     private TouchPad touchPad;
+    private TouchPad.Options padOptions;
+    private OverlayMenu overlay;
+    private boolean overlayTouch;
+    private int fpsLimit;
+    private String fpsCounter;
     private boolean surfaceReady, started;
     private int displayWidth, displayHeight;
 
@@ -128,6 +145,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         pad.tapClicks = true;
         /* touch_camera: the right stick where the finger lands ("stick", the default) or the finger's swipe ("swipe") */
         pad.camera = TouchPad.Options.camera(android.system.Os.getenv("PORT_OPTION_TOUCH_CAMERA"));
+        /* The player's own layout, next to the saves in userdata, so a copy of that folder has it too. */
+        pad.layouts = new PadLayouts(new File(getExternalFilesDir(null), "userdata/touch-layout.txt"));
+        padOptions = pad;
         touchPad = new TouchPad(this, new TouchPad.Host() {
             /* No game state from this game: always play. */
             @Override public int gameState() { return 1; }
@@ -155,16 +175,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         File userdata = new File(getExternalFilesDir(null), "userdata");
         if (!userdata.isDirectory() && !userdata.mkdirs()) { refuse("Cannot create " + userdata); return; }
         String renderer = launch != null && launch.renderer() != null ? launch.renderer() : "gles";
-        String fpsLimitOption = android.system.Os.getenv("PORT_OPTION_FPS_LIMIT");
-        int fps = 60;
-        if ("display".equals(fpsLimitOption)) {
-            android.view.Display d = getDisplay();
-            if (d != null) fps = Math.round(d.getRefreshRate());
-        } else {
-            try { if (fpsLimitOption != null) fps = Integer.parseInt(fpsLimitOption); }
-            catch (NumberFormatException ignored) { }
-        }
-        int error = nativeConfigure(fps, getIntent().getIntExtra("queryWaitUs", 0), getIntent().getIntExtra("precacheWaitUs", 50), false);
+        fpsLimit = fpsLimit(android.system.Os.getenv("PORT_OPTION_FPS_LIMIT"));
+        int error = nativeConfigure(fpsLimit, getIntent().getIntExtra("queryWaitUs", 0), getIntent().getIntExtra("precacheWaitUs", 50), false);
         if (error == 0) error = nativeStart(userdata.getAbsolutePath(), renderer, false, displayWidth, displayHeight, 0);
         if (error != 0) { refuse("Could not start the game thread: " + error); return; }
         started = true;
@@ -172,18 +184,94 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
         if (touchPad != null) touchPad.start();
         if (launch != null) launch.starting();
-        int counter = FpsCounter.mode(android.system.Os.getenv("PORT_OPTION_FPS_COUNTER"), FpsCounter.OFF);
+        showCounter(android.system.Os.getenv("PORT_OPTION_FPS_COUNTER"));
+        handler.post(progress);
+    }
+
+    /** The launcher's "fps_limit": a number, or "display" for the screen's rate. */
+    private int fpsLimit(String chosen) {
+        if ("display".equals(chosen)) {
+            android.view.Display d = getDisplay();
+            if (d != null) return Math.round(d.getRefreshRate());
+        } else {
+            try { if (chosen != null) return Integer.parseInt(chosen); }
+            catch (NumberFormatException ignored) { }
+        }
+        return 60;
+    }
+
+    /** The FPS counter in one of its modes (fps_counter), in place of the one that shows. */
+    private void showCounter(String option) {
+        if (fpsOverlay != null) {
+            fpsOverlay.stop();
+            root.removeView(fpsOverlay);
+            fpsOverlay = null;
+        }
+        fpsCounter = option;
+        String renderer = launch != null && launch.renderer() != null ? launch.renderer() : "gles";
+        int counter = FpsCounter.mode(option, FpsCounter.OFF);
         if (counter != FpsCounter.OFF) {
             float scale = FpsCounter.hudScale(getResources().getDisplayMetrics().density);
             if (counter == FpsCounter.FRAME_RATE) fpsOverlay = FpsOverlay.frameRateOnly(this, scale, GameActivity::nativeFrameTimes);
             else fpsOverlay = new FpsOverlay(this, scale, GameActivity::nativeFrameTimes, counter == FpsCounter.SYSTEM
-                ? new SystemInfo(this, renderer, displayWidth, displayHeight, fps,
+                ? new SystemInfo(this, renderer, displayWidth, displayHeight, fpsLimit,
                     getDisplay() != null ? getDisplay().getRefreshRate() : 0) : null);
             root.addView(fpsOverlay, 1, new FrameLayout.LayoutParams(-1, -1));
             fpsOverlay.start();
         }
-        handler.post(progress);
     }
+
+    /** The settings menu over the running game (port.json: app.overlayMenu), from the game's first frame on. */
+    private void addOverlay() {
+        List<MenuOption> entries = new ArrayList<>();
+        for (Map<String, Object> option : launch.overlayOptions()) entries.add(MenuOption.of(option));
+        overlay = new OverlayMenu(this, launch.language(), launch.overlayStyle(), entries, new OverlayMenu.Host() {
+            @Override public boolean opened(boolean open) {
+                releaseInput();
+                if (open) touchPad.stop(); else touchPad.start();
+                if (fpsOverlay != null) { if (open) fpsOverlay.stop(); else fpsOverlay.start(); }   // not the pause's rate
+                /* Held before it is paused: a frame between the two would find no surface to draw into. */
+                if (open) nativeHold(true);
+                nativePause(open);
+                if (!open) nativeHold(false);
+                return true;
+            }
+            @Override public boolean live(String key) {
+                switch (key) {
+                    case "touch_controls": case "touch_controls_alpha": case "touch_camera":
+                    case "fps_limit": case "fps_counter": return true;
+                    default: return false;
+                }
+            }
+            @Override public void apply(String key, String value) {
+                switch (key) {
+                    case "touch_controls": padOptions.mode = value; break;
+                    case "touch_controls_alpha": padOptions.alphaPercent = Integer.parseInt(value); break;
+                    case "touch_camera": padOptions.camera = TouchPad.Options.camera(value); break;
+                    case "fps_counter": showCounter(value); return;
+                    case "fps_limit":
+                        fpsLimit = fpsLimit(value);
+                        nativeFpsLimit(fpsLimit);
+                        if (FpsCounter.mode(fpsCounter, FpsCounter.OFF) == FpsCounter.SYSTEM) showCounter(fpsCounter);   // it names the limit
+                        return;
+                    default: return;
+                }
+                touchPad.apply(padOptions);
+            }
+            @Override public void save(String key, String value) { launch.setOption(key, value); }
+            @Override public boolean preview(String key, boolean on) {
+                if (!key.equals("touch_controls_alpha")) return false;
+                touchPad.preview(on);
+                return true;
+            }
+            @Override public TouchPad pad() { return touchPad; }
+            @Override public void gameKey(KeyEvent event) { GameActivity.this.gameKey(event); }
+            @Override public boolean free(int left, int top, int right, int bottom) { return touchPad.free(left, top, right, bottom); }
+        });
+        root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private boolean menuOpen() { return overlay != null && overlay.isOpen(); }
 
     /** The game's state twice a second: Integer.MAX_VALUE once a frame was shown, MIN_VALUE while it runs
      *  without one, else its exit code. */
@@ -208,6 +296,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     shown.animate().alpha(0f).setDuration(250).withEndAction(() -> root.removeView(shown)).start();
                 }
                 if (launch != null) launch.firstFrame(root);
+                if (overlay == null && launch != null && launch.overlayMenu()) addOverlay();
             } else if (result != Integer.MIN_VALUE) {
                 if (result != 0 && getIntent().getBooleanExtra(GameWatchActivity.EXTRA_WATCHED, false)) {
                     /* The crash monitor shows the report; without it the message below stays. */
@@ -284,11 +373,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE))
             .registerInputDeviceListener(gamepads, handler);
-        nativePause(false);
+        nativePause(menuOpen());
         if (started) padConnectedChanged();
-        if (fpsOverlay != null) fpsOverlay.start();
-
-        if (touchPad != null && started) touchPad.start();
+        if (fpsOverlay != null && !menuOpen()) fpsOverlay.start();
+        if (touchPad != null && started && !menuOpen()) touchPad.start();
     }
     @Override protected void onPause() {
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE))
@@ -298,12 +386,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         nativePause(true);
         super.onPause();
     }
-    @Override protected void onDestroy() { handler.removeCallbacks(progress); super.onDestroy(); }
+    @Override protected void onDestroy() { handler.removeCallbacks(progress); if (overlay != null) nativeHold(false); super.onDestroy(); }
 
     /** The on-screen pad takes the touches while it is shown; without it, one finger is the mouse: it moves the
      *  pointer, and touching holds the left button. Positions go as fractions of the surface; the host scales them
      *  to the game's window. */
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        /* The menu over the game comes first: its open panel, or a gesture that begins on its handle. */
+        if (overlay != null && event.getActionMasked() == MotionEvent.ACTION_DOWN) overlayTouch = overlay.dispatchTouchEvent(event);
+        else if (overlayTouch) overlay.dispatchTouchEvent(event);
+        if (overlayTouch) return true;
         if (touchPad != null && touchPad.showing()) return super.dispatchTouchEvent(event);
         int w = root.getWidth(), h = root.getHeight();
         if (!started || w <= 0 || h <= 0) return super.dispatchTouchEvent(event);
@@ -317,6 +409,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             && action != MotionEvent.ACTION_CANCEL) return true;
         float x = event.getX() / w, y = event.getY() / h;
         if (action == MotionEvent.ACTION_DOWN) nativePointer(x, y, 0);   /* the pointer arrives before the button */
+        pointerX = x; pointerY = y;
         nativePointer(x, y, down ? 1 : 0);
         return true;
     }
@@ -324,6 +417,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     /** Keyboard keys go to the game as Windows virtual-key codes; extend the map (and add gamepad handling through
      *  nativeGamepad) as the game needs. */
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (overlay != null && overlay.key(event)) return true;
+        return gameKey(event) || super.dispatchKeyEvent(event);
+    }
+
+    private boolean gameKey(KeyEvent event) {
         if (started && isGamepad(event.getSource())) {
             if (touchPad != null) touchPad.padUsed(event.getDeviceId());
             if (padButton(event.getKeyCode(), event.getAction() == KeyEvent.ACTION_DOWN)) {
@@ -333,10 +431,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
         int vk = virtualKey(event.getKeyCode());
         if (vk != 0 && started) {
-            nativeKey(vk, event.getAction() == KeyEvent.ACTION_DOWN);
+            boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            keysDown.set(vk, down);
+            nativeKey(vk, down);
             return true;
         }
-        return super.dispatchKeyEvent(event);
+        return false;
+    }
+
+    /** Lets go of everything the player holds: what is lifted while the menu is open never reaches the game. */
+    private void releaseInput() {
+        for (int vk = keysDown.nextSetBit(0); vk >= 0; vk = keysDown.nextSetBit(vk + 1)) nativeKey(vk, false);
+        keysDown.clear();
+        nativePointer(pointerX, pointerY, 0);
+        padButtons = padLeftTrigger = padRightTrigger = padLx = padLy = padRx = padRy = 0;
+        sendPad();
     }
 
     /* A physical gamepad is the game's XInput pad: wButtons bits, triggers 0-255, sticks -32768..32767 with up
@@ -347,6 +456,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private int touchButtons, touchLeftTrigger, touchRightTrigger, touchLx, touchLy, touchRx, touchRy;
     private float pointerX, pointerY;
     private boolean padSeen;
+    private final BitSet keysDown = new BitSet();
 
     private static boolean isGamepad(int source) {
         return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
@@ -389,6 +499,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (overlay != null && overlay.motion(event)) return true;
         if (started && event.getAction() == MotionEvent.ACTION_MOVE && isGamepad(event.getSource())) {
             if (touchPad != null) touchPad.padUsed(event.getDeviceId());
             padLx = axis(event, MotionEvent.AXIS_X, false);

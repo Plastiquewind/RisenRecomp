@@ -191,6 +191,14 @@ Besides the game files and the renderer, the launcher offers:
 
 The launcher also checks this repository's releases for updates; see below.
 
+### Settings menu in the game
+
+The frame rate limit, the FPS counter, the on-screen controls, their opacity and the camera control can also be changed
+while the game runs, and take effect at once. The menu opens by swiping the handle at the edge of the screen inwards, by
+holding Select (Back) on a gamepad, or with Android's Back key; Back, B or a tap beside the menu closes it. The game and
+its sound stand still meanwhile. The menu also moves and resizes the buttons of the on-screen pad (kept in
+`touch-layout.txt` in userdata), and moves or hides the handle itself. A keyboard's Escape key still goes to the game.
+
 ## Controls
 
 The game runs in controller mode, as Steam launches it for a gamepad.

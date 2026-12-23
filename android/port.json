@@ -15,6 +15,7 @@
     "allFilesAccess": true,
     "autoLaunch": false,
     "adrenoOnly": true,
+    "overlayMenu": true,
     "processes": {
       "launcher": ":launcher"
     },
