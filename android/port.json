@@ -62,6 +62,7 @@
       "renderers": [
         "dxvk-turnip",
         "dxvk",
+        "dxvk-panvk",
         "gles"
       ],
       "intro": {
@@ -128,6 +129,30 @@
           "ru": "DXVK на системном драйвере Vulkan. Нужны Vulkan 1.3 и поддержка текстур DXT (BC) в драйвере.",
           "de": "DXVK auf dem Vulkan-Systemtreiber der GPU. Braucht Vulkan 1.3 und DXT-(BC-)Texturen im Treiber.",
           "pl": "DXVK na systemowym sterowniku Vulkan. Wymaga Vulkan 1.3 i tekstur DXT (BC) w sterowniku."
+        }
+      },
+      {
+        "id": "dxvk-panvk",
+        "kind": "panvk",
+        "title": "DXVK (PanVK) · experimental",
+        "vulkan": "1.3",
+        "minSdk": 30,
+        "driver": "libport_panvk.so",
+        "libraries": [
+          "libport_panvk.so",
+          "libdxvk_d3d9.so",
+          "libc++_shared.so",
+          "libadrenotools.so",
+          "libhook_impl.so",
+          "libmain_hook.so",
+          "libfile_redirect_hook.so",
+          "libgsl_alloc_hook.so"
+        ],
+        "description": {
+          "en": "DXVK on the Mesa PanVK driver shipped with the port, for Mali GPUs. May run faster than OpenGL ES, or not start at all.",
+          "ru": "DXVK на драйвере Mesa PanVK из порта, для видеочипов Mali. Может работать быстрее OpenGL ES, а может и не запуститься.",
+          "de": "DXVK auf dem mitgelieferten Mesa-PanVK-Treiber, für Mali-GPUs. Läuft vielleicht schneller als OpenGL ES, startet vielleicht gar nicht.",
+          "pl": "DXVK na dołączonym sterowniku Mesa PanVK, dla układów Mali. Może działać szybciej niż OpenGL ES albo wcale się nie uruchomić."
         }
       },
       {

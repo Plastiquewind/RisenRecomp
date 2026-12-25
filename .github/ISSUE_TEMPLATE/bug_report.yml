@@ -25,7 +25,7 @@ body:
       label: Project priorities
       description: The README lists what the port is built and tested for. Other setups may work, but get less attention.
       options:
-        - label: I read the [project priorities](https://github.com/Plastiquewind/RisenRecomp#status-and-priorities) in the README (Turnip on Adreno 6xx/7xx, a physical controller, active cooling) and understand that only Adreno GPUs are supported (bug reports from other GPUs are closed), and that problems with touch-only play or passively cooled phones get less attention.
+        - label: I read the [project priorities](https://github.com/Plastiquewind/RisenRecomp#status-and-priorities) in the README (Turnip on Adreno 6xx/7xx, a physical controller, active cooling) and understand that Adreno GPUs are supported, Mali and Immortalis GPUs only experimentally (their problems may not be fixed) and other GPUs not at all (bug reports from them are closed), and that problems with touch-only play or passively cooled phones get less attention.
           required: true
   - type: textarea
     id: problem
@@ -53,10 +53,11 @@ body:
     id: gpu
     attributes:
       label: GPU
-      description: The launcher's Diagnostics page shows it on the GPU line. Phones with a Snapdragon chip have an Adreno GPU. This port supports only Adreno GPUs.
+      description: The launcher's Diagnostics page shows it on the GPU line. Phones with a Snapdragon chip have an Adreno GPU. Most phones with a MediaTek, Google Tensor or older Exynos chip have a Mali one.
       options:
         - Adreno
-        - Other
+        - Mali or Immortalis (experimental)
+        - Other (not supported)
     validations:
       required: true
   - type: dropdown
@@ -66,6 +67,7 @@ body:
       options:
         - DXVK (Turnip)
         - DXVK (Vulkan)
+        - DXVK (PanVK), experimental
         - OpenGL ES
         - Not sure
     validations:

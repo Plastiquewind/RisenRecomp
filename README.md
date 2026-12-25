@@ -5,7 +5,8 @@
 Native Android ARM64 port of **Risen** (PC, Steam), built by statically recompiling the original 64-bit x86-64
 `Risen.exe` and the DLLs it loads to C, compiling that C for AArch64 with the Android NDK, and supplying an Android
 Win32 / Direct3D 9 compatibility host. Direct3D 9 runs on Vulkan through DXVK, on the device's driver or a bundled
-Mesa Turnip, or on OpenGL ES 3.2 through the host's own renderer. No x86 emulator runs on the phone.
+Mesa Turnip (PanVK on Mali GPUs, experimental), or on OpenGL ES 3.2 through the host's own renderer. No x86 emulator
+runs on the phone.
 
 > **The original port.** This repository is the original Risen Android port, and its official builds are published
 > only on its [Releases](https://github.com/Plastiquewind/RisenRecomp/releases) page. Builds from forks are made and
@@ -35,16 +36,24 @@ The port runs on a device and is under development. Its priorities are:
 Everything else is secondary: other drivers on Adreno (the system Vulkan driver, the OpenGL ES renderer), touch-only
 play, and phones without active cooling. These may work, but get less attention and testing.
 
-**Only Adreno GPUs are supported.** Devices with any other GPU (ARM Mali or Immortalis, Samsung Xclipse, Imagination
-PowerVR and others; this includes most Exynos, MediaTek and Google Tensor devices) may run the port, but problems on
-them are not investigated or fixed, and bug reports from them are closed. The launcher says so once, before the first
-start. Pull requests that fix something on another GPU are considered, but the maintainer has no way to check that
-they work: such a pull request must not change anything on Adreno, must include evidence from the contributor's own
+**Adreno GPUs are supported; Mali GPUs are an experiment.** On ARM Mali and Immortalis GPUs the launcher offers DXVK on
+Mesa's PanVK driver as an experimental renderer, next to OpenGL ES. It may be slow, show glitches or not start at all on
+a given device. Bug reports from Mali devices are welcome and stay open, but they get less attention and may not be fixed.
+
+Devices with any other GPU (Samsung Xclipse, Imagination PowerVR and others) may run the port, but problems on them are
+not investigated or fixed, and bug reports from them are closed. The launcher says so once, before the first start.
+
+Pull requests that fix something on a GPU other than Adreno are considered, but the maintainer can check few such
+devices, if any: such a pull request must not change anything on Adreno, must include evidence from the contributor's own
 device (device, GPU, driver version, before and after), and may break again in a later release without notice.
 
 Tested on a Retroid Pocket 5 (Snapdragon 865, Adreno 650, active cooling). Menus, a new game, gameplay, Bink
 movies, FMOD sound, saves with thumbnails, a physical controller and the on-screen pad work, with DXVK on Turnip
 and with OpenGL ES.
+
+The experimental PanVK renderer was tested on one Mali device, a Samsung Galaxy S21 (Exynos 2100, Mali-G78): the menu,
+a new game with its opening movie and the first minutes on the beach ran without a visible fault. It was slower than
+OpenGL ES there, 17 to 21 fps against 28 in the same place at 1920x1080 with the game's high settings.
 
 ## Requirements
 
@@ -54,8 +63,9 @@ and with OpenGL ES.
   27.2.12479018; JDK 17 or newer.
 - Git, and the shared repositories as submodules (`git submodule update --init --recursive`).
 
-The native libraries are built from upstream sources with tools that `fetch_sources.py` downloads; the repository
-holds no prebuilt binaries and needs no Vulkan SDK.
+The native libraries are built from upstream sources with tools that `fetch_sources.py` downloads, except the
+experimental PanVK driver for Mali GPUs, which `fetch_panvk.py` downloads finished; the repository holds no prebuilt
+binaries and needs no Vulkan SDK.
 
 ## Configure
 
@@ -84,6 +94,7 @@ $env:JAVA_HOME = "C:\Path\To\JDK"
    python ext/android-port-native-libs/tools/build_vkd3d.py
    python ext/android-port-native-libs/tools/fetch_sources.py --only mesa
    python ext/android-port-native-libs/tools/build_turnip.py
+   python ext/android-port-native-libs/tools/fetch_panvk.py    # the PanVK driver for Mali GPUs
    ```
 
 2. **Lift the game's images once** (the executable and every DLL it loads; `--list` names them):
@@ -163,6 +174,8 @@ To publish a release:
    - **DXVK (Turnip)**: DXVK on the bundled Mesa Turnip driver, for Adreno 6xx/7xx. The default where it runs, and
      the fastest.
    - **DXVK (Vulkan)**: DXVK on the device's own Vulkan driver, which needs Vulkan 1.3 and DXT (BC) textures.
+   - **DXVK (PanVK) · experimental**: DXVK on the bundled Mesa PanVK driver, offered on Mali GPUs only. OpenGL ES stays
+     the default there.
    - **OpenGL ES**: the host's Direct3D 9 on OpenGL ES 3.2, for devices where neither DXVK choice runs. It works on
      any GPU, but is slower than DXVK and shows some small rendering artifacts.
 4. **Play**. The game's settings, saves and logs are in `Android/data/com.risenrecomp.port/files/userdata`
@@ -269,8 +282,8 @@ by this port's author, which was built on phys-winner's
 - the build tools in `ext/android-port-build`.
 
 The x86-64 lift is generated by pcrecomp. Third-party components keep their own licenses, listed with their notices
-in `THIRD_PARTY_NOTICES.md`: pcrecomp, MojoShader, DXVK, vkd3d-shader, libadrenotools and Mesa Turnip, among
-others.
+in `THIRD_PARTY_NOTICES.md`: pcrecomp, MojoShader, DXVK, vkd3d-shader, libadrenotools, Mesa Turnip and Mesa PanVK,
+among others.
 
 Many thanks to phys-winner, the author of the [BioShock port](https://github.com/phys-winner/pc_decomp_bs1),
 for the references and the inspiration.

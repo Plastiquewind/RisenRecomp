@@ -43,6 +43,7 @@ needs a stronger one, say so and let the user switch.
 ## Build
 
 ```powershell
+python ext/android-port-native-libs/tools/fetch_panvk.py       # once: the PanVK driver for Mali GPUs
 python tools/lift_module.py --list
 python tools/lift_module.py <module>                          # game_pc/, analysis/, generated/, config/modules.json
 python ext/android-port-build/tools/build_android64.py

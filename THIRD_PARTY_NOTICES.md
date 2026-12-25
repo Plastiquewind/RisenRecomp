@@ -42,6 +42,7 @@ The APK bundles these libraries, built from the pinned upstream sources named be
 | MinGW-w64 DirectX headers bundled with DXVK | Revision in the DXVK tree | LGPL and MinGW-w64 terms | `MinGW-w64 headers (DXVK).txt` |
 | LLVM libc++ shared runtime | Android NDK 27.2.12479018 | Apache-2.0 with LLVM exceptions and included notices | `LLVM libc++ (Android NDK).txt` |
 | Mesa Turnip Vulkan driver (freedreno), built from source | Mesa 27.0.0-devel, `c5ef4bdfabf2e1a76d5e41ab8e5d75ddbc121275` | MIT for Mesa's core; other licenses for some files, see Mesa's `docs/license.rst` | `Mesa Turnip.txt` |
+| Mesa PanVK Vulkan driver for Arm Mali GPUs, built and patched by faux123 | PanVK faux123 universal 2.0.0 (Mesa 26.3.0-devel, `5a07217f`, with the patches of zenithblue-oss/panvk-kbase-android) | MIT | `Mesa PanVK.txt` |
 | libadrenotools | `8fae8ce254dfc1344527e05301e43f37dea2df80` | BSD-2-Clause | `adrenotools.txt` |
 | linkernsbypass (bundled with libadrenotools) | `aa3975893d83ef1bc84c321ec60c65fbf1287887` | BSD-2-Clause | `linkernsbypass.txt` |
 | vkd3d-shader, linked statically into `librisen.so` | 2.1, <https://gitlab.winehq.org/wine/vkd3d> | LGPL-2.1-or-later | `vkd3d-shader (LGPL-2.1).txt`, `vkd3d-shader authors.txt` |
@@ -53,6 +54,11 @@ the launcher is the player's own file and is not distributed with the port. `ext
 holds the complete source vkd3d-shader is built from; `hlsl_codegen.c` and `hlsl.c` carry dated modifications
 marked "UT3 port" (bounded folding loops, one walk for the expression folds, no unconditional trace), and every file
 is hash-pinned in `ext/android-port-native-libs/dependencies-vkd3d.json`.
+
+The PanVK driver is not built here: `ext/android-port-native-libs/tools/fetch_panvk.py` downloads the finished driver from
+[its author's release](https://github.com/faux123/panvk-faux123-driver-ace/releases/tag/v2.0.0), checks it against the hash
+in `dependencies-panvk.json` and packages it unchanged as `libport_panvk.so`. The author's own patches are not public as
+source.
 
 Sound in this 64-bit build goes through the Windows audio endpoint API (WASAPI) implemented over Android's AAudio by
 the host; no OpenAL Soft or Oboe library is bundled in the APK. The shared repository also builds them for 32-bit
