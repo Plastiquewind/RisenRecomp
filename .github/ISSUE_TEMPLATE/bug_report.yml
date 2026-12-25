@@ -25,7 +25,7 @@ body:
       label: Project priorities
       description: The README lists what the port is built and tested for. Other setups may work, but get less attention.
       options:
-        - label: I read the [project priorities](https://github.com/Plastiquewind/RisenRecomp#status-and-priorities) in the README (Turnip on Adreno 6xx/7xx, a physical controller, active cooling) and understand that only Adreno GPUs are supported (reports from other GPUs are closed) and that problems with touch-only play or passively cooled phones get less attention.
+        - label: I read the [project priorities](https://github.com/Plastiquewind/RisenRecomp#status-and-priorities) in the README (Turnip on Adreno 6xx/7xx, a physical controller, active cooling) and understand that only Adreno GPUs are supported (bug reports from other GPUs are closed), and that problems with touch-only play or passively cooled phones get less attention.
           required: true
   - type: textarea
     id: problem
@@ -46,7 +46,7 @@ body:
     attributes:
       label: Port version
       description: Shown in the launcher's About page.
-      placeholder: 0.1.0
+      placeholder: 0.1.2
     validations:
       required: true
   - type: dropdown
@@ -80,4 +80,4 @@ body:
     id: save
     attributes:
       label: Save file
-      description: Optional. If the problem depends on your progress or on a particular save (the port keeps saves in `Android/data/com.risenrecomp.port/files/userdata`), put the save files in a ZIP and drag it here, so the problem can be reproduced. Skip it when the problem has nothing to do with a save. Saves are public on this page.
+      description: Optional. If the problem depends on your progress or on a particular save, put the save files from `Android/data/com.risenrecomp.port/files/userdata` in a ZIP and drag it here, so the problem can be reproduced. Skip it when the problem has nothing to do with a save. Saves are public on this page.

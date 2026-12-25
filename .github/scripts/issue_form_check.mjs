@@ -3,9 +3,13 @@
 //   node issue_form_check.mjs check    a new issue was opened (GITHUB_EVENT_PATH): label it "needs-triage"; when the
 //                                      body is not a form or a required field is empty, also label it "needs-form"
 //                                      and comment what is missing; label a bug report from a GPU other than
-//                                      Adreno "gpu-unsupported" (the label only: closing is the maintainer's call)
+//                                      Adreno "gpu-unsupported", or "gpu-mali" for a Mali or Immortalis GPU when the
+//                                      port has the PanVK renderer (the label only: closing is the maintainer's call)
 //   node issue_form_check.mjs sweep    for open issues labelled "needs-form": take the label off once the body is
 //                                      complete; close with a comment those whose request is older than GRACE_DAYS
+//
+// Whether the port has the PanVK renderer comes from android/port.json, so this file is the same in every port.
+// It is a copy: the original is in android-port-devkit (skill go-public), whose tools/github_files.py writes it here.
 //
 // Owners, members and collaborators are never checked. DRY_RUN=1 logs the write calls instead of making them.
 // Runs from .github/workflows/issue-form.yml with GITHUB_REPOSITORY and GITHUB_TOKEN set.
@@ -20,7 +24,9 @@ const MARKER = '<!-- issue-form-check -->';
 const LABEL_TRIAGE = 'needs-triage';
 const LABEL_FORM = 'needs-form';
 const LABEL_GPU = 'gpu-unsupported';
+const LABEL_MALI = 'gpu-mali';
 const GRACE_DAYS = 7;
+const PORT_SPEC = process.env.PORT_SPEC ?? new URL('../../android/port.json', import.meta.url);
 
 // Required fields per form, by the label text GitHub writes as "### <label>" in the issue body.
 // These must match the labels in .github/ISSUE_TEMPLATE/bug_report.yml and feature_request.yml.
@@ -68,15 +74,28 @@ export function missingFields(body) {
   return FORMS[form].required.filter((heading) => !filled(secs.get(heading)));
 }
 
-// True for a report from a GPU other than Adreno. The GPU line of the pasted diagnostic report decides when it names
-// a GPU ("GPU: Adreno (TM) 740 (Qualcomm); ..."); otherwise the form's GPU field does ("Adreno" or "Other"). The
-// feature form has neither, so a feature request is never labelled.
-export function unsupportedGpu(secs) {
+// True when a distribution of the port offers a renderer of the kind "panvk": Mali GPUs are then supported
+// experimentally.
+export function supportsMali(spec) {
+  const offered = new Set((spec.distributions ?? []).flatMap((distribution) => distribution.renderers ?? []));
+  return (spec.renderers?.modes ?? []).some((mode) => mode.kind === 'panvk' && offered.has(mode.id));
+}
+
+// The label for the reporter's GPU, or null for an Adreno one. The GPU line of the pasted diagnostic report decides
+// when it names a GPU ("GPU: Adreno (TM) 740 (Qualcomm); ..."); otherwise the form's GPU field does ("Adreno", "Mali
+// or Immortalis (experimental)" where the port supports it, or "Other", with or without more words). The feature form
+// has neither, so a feature request is never labelled.
+export function gpuLabel(secs, mali) {
+  const maliLabel = mali ? LABEL_MALI : LABEL_GPU;
   const line = /^[ \t]*GPU:(.*)$/m.exec(secs.get('Diagnostic report') ?? '')?.[1] ?? '';
-  // First, because the launcher ends another GPU's line with "not supported by this port (only Adreno)".
-  if (/mali|immortalis|xclipse|powervr|not supported by this port/i.test(line)) return true;
-  if (/adreno/i.test(line)) return false;
-  return secs.get('GPU') === 'Other';
+  // Mali first: launchers without the PanVK renderer end its line with "not supported by this port (only Adreno)" too.
+  // That ending is also why the other GPUs come before Adreno.
+  if (/mali|immortalis/i.test(line)) return maliLabel;
+  if (/xclipse|powervr|not supported by this port/i.test(line)) return LABEL_GPU;
+  if (/adreno/i.test(line)) return null;
+  const chosen = secs.get('GPU') ?? '';
+  if (chosen.startsWith('Mali')) return maliLabel;
+  return chosen.startsWith('Other') ? LABEL_GPU : null;
 }
 
 async function api(path, options = {}) {
@@ -142,9 +161,10 @@ async function check() {
     return;
   }
 
-  if (unsupportedGpu(secs)) {
-    await addLabels(issue.number, [LABEL_GPU]);
-    console.log(`#${issue.number}: GPU other than Adreno; labelled ${LABEL_GPU}`);
+  const gpu = gpuLabel(secs, supportsMali(JSON.parse(readFileSync(PORT_SPEC, 'utf8'))));
+  if (gpu) {
+    await addLabels(issue.number, [gpu]);
+    console.log(`#${issue.number}: GPU other than Adreno; labelled ${gpu}`);
   }
 
   const missing = missingFields(issue.body);

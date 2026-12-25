@@ -1,0 +1,5 @@
+{
+  "priorities": "Turnip on Adreno 6xx/7xx, a physical controller, active cooling",
+  "secondary": "touch-only play or passively cooled phones",
+  "saves": "Android/data/com.risenrecomp.port/files/userdata"
+}
