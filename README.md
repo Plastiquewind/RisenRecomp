@@ -52,8 +52,9 @@ movies, FMOD sound, saves with thumbnails, a physical controller and the on-scre
 and with OpenGL ES.
 
 The experimental PanVK renderer was tested on one Mali device, a Samsung Galaxy S21 (Exynos 2100, Mali-G78): the menu,
-a new game with its opening movie and the first minutes on the beach ran without a visible fault. It was slower than
-OpenGL ES there, 17 to 21 fps against 28 in the same place at 1920x1080 with the game's high settings.
+a new game with its opening movie and the first minutes on the beach ran without a visible fault. Standing in one place
+at 1280x720 it ran about as fast as OpenGL ES there, 45 fps against 40 to 44 on a cool phone. Both slow down to 30 to 37
+fps or less once the phone is hot.
 
 ## Requirements
 
