@@ -26,10 +26,14 @@ const size_t port_game_text_count = 0;
 /* The game thread, once a frame: poll the game's state here if the port needs it. */
 void port_game_frame(void) {}
 
-/* Boot defaults for this game. The event-query helper can leave the game's GetData poll spinning forever (a freeze),
- * so it is off here. setenv with overwrite 0 keeps a value from env.txt, e.g. HOST64_EVENT_LAG=1 to test it. */
+/* Boot defaults for this game. The game waits on an event query every frame until the GPU is done. The host's
+ * event-query helper lets it run one frame ahead instead, but on Turnip it can leave the GetData poll spinning forever
+ * (a freeze), so it is on with PanVK only. There the wait kept the GPU from ever looking busy, and Android left its
+ * clock low: 28 fps instead of 45 on a Mali-G78. The host sets VOID_DXVK_PANVK before it calls this. setenv with
+ * overwrite 0 keeps a value from env.txt, e.g. HOST64_EVENT_LAG=0 to compare. */
 void port_game_boot(void) {
-    setenv("HOST64_EVENT_LAG", "0", 0);
+    const char *panvk = getenv("VOID_DXVK_PANVK");
+    setenv("HOST64_EVENT_LAG", panvk && *panvk == '1' ? "1" : "0", 0);
 }
 
 /* PORT_STATE_* bits; the touch pad shows in PORT_STATE_GAMEPLAY. Without a way to tell, report gameplay. */
