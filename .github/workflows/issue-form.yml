@@ -26,6 +26,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/
             /android/port.json
+            /android/app/AndroidManifest.xml
           sparse-checkout-cone-mode: false
 
       - uses: actions/setup-node@v4

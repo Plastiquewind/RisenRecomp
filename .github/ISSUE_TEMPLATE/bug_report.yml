@@ -34,50 +34,14 @@ body:
       description: What you did, what you expected and what happened instead. Screenshots help.
     validations:
       required: true
-  - type: input
-    id: device
-    attributes:
-      label: Device
-      placeholder: Samsung Galaxy S23+, Android 14
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: Port version
-      description: Shown in the launcher's About page.
-      placeholder: 0.1.2
-    validations:
-      required: true
-  - type: dropdown
-    id: gpu
-    attributes:
-      label: GPU
-      description: The launcher's Diagnostics page shows it on the GPU line. Phones with a Snapdragon chip have an Adreno GPU. Most phones with a MediaTek, Google Tensor or older Exynos chip have a Mali one.
-      options:
-        - Adreno
-        - Mali or Immortalis (experimental)
-        - Other (not supported)
-    validations:
-      required: true
-  - type: dropdown
-    id: renderer
-    attributes:
-      label: Renderer
-      options:
-        - DXVK (Turnip)
-        - DXVK (Vulkan)
-        - DXVK (PanVK), experimental
-        - OpenGL ES
-        - Not sure
-    validations:
-      required: true
   - type: textarea
     id: diagnostics
     attributes:
       label: Diagnostic report
-      description: Launcher, Diagnostics page, copy the diagnostic report and paste it here.
+      description: In the launcher, choose the renderer you had when the problem happened. Then open **Diagnostics**, tap **Copy diagnostic report** and paste it here. It holds no account names or personal files. If the launcher does not open, write "launcher does not open".
       render: text
+    validations:
+      required: true
   - type: textarea
     id: save
     attributes:

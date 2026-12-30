@@ -1,14 +1,16 @@
 // Checks that issues came through one of the issue forms in .github/ISSUE_TEMPLATE.
 //
 //   node issue_form_check.mjs check    a new issue was opened (GITHUB_EVENT_PATH): label it "needs-triage"; when the
-//                                      body is not a form or a required field is empty, also label it "needs-form"
-//                                      and comment what is missing; label a bug report from a GPU other than
+//                                      body is not a form, a required field is empty or a bug report lacks the
+//                                      launcher's diagnostic report, also label it "needs-form" and comment what is
+//                                      missing; label a bug report from a GPU other than
 //                                      Adreno "gpu-unsupported", or "gpu-mali" for a Mali or Immortalis GPU when the
 //                                      port has the PanVK renderer (the label only: closing is the maintainer's call)
 //   node issue_form_check.mjs sweep    for open issues labelled "needs-form": take the label off once the body is
 //                                      complete; close with a comment those whose request is older than GRACE_DAYS
 //
-// Whether the port has the PanVK renderer comes from android/port.json, so this file is the same in every port.
+// Whether the port has the PanVK renderer comes from android/port.json, and its package from the Android manifest, so
+// this file is the same in every port.
 // It is a copy: the original is in android-port-devkit (skill go-public), whose tools/github_files.py writes it here.
 //
 // Owners, members and collaborators are never checked. DRY_RUN=1 logs the write calls instead of making them.
@@ -27,14 +29,15 @@ const LABEL_GPU = 'gpu-unsupported';
 const LABEL_MALI = 'gpu-mali';
 const GRACE_DAYS = 7;
 const PORT_SPEC = process.env.PORT_SPEC ?? new URL('../../android/port.json', import.meta.url);
+const PORT_MANIFEST = process.env.PORT_MANIFEST ?? new URL('../../android/app/AndroidManifest.xml', import.meta.url);
+const REPORT = 'Diagnostic report';
 
 // Required fields per form, by the label text GitHub writes as "### <label>" in the issue body.
 // These must match the labels in .github/ISSUE_TEMPLATE/bug_report.yml and feature_request.yml.
 const FORMS = {
   bug: {
     detect: 'What happens',
-    required: ['Existing issues', 'One problem per issue', 'Project priorities', 'What happens', 'Device',
-      'Port version', 'GPU', 'Renderer'],
+    required: ['Existing issues', 'One problem per issue', 'Project priorities', 'What happens', REPORT],
   },
   feature: {
     detect: 'Request',
@@ -66,12 +69,29 @@ export function detectForm(secs) {
   return null;
 }
 
-// Returns the required fields that are empty, or every required field when no form matches.
-export function missingFields(body) {
+// Returns whether the text holds the launcher's diagnostic report of this port, wherever the reporter pasted it: its
+// lines "Package:", "Version:", "GPU:" and "Renderer:", with the port's own package. A report from a launcher older than
+// a line that was added later still counts. Without a launcher there is no report: saying so is enough.
+export function hasReport(text, portPackage) {
+  const line = (name) => new RegExp(`^[ \\t]*${name}:[ \\t]*(\\S.*)$`, 'm').exec(text ?? '')?.[1].trim();
+  const name = line('Package');
+  if (name === undefined) return /launcher\b.{0,30}(\bnot|n['’]t)\s+open/i.test(text ?? '');
+  return name === portPackage && ['Version', 'GPU', 'Renderer'].every((field) => line(field) !== undefined);
+}
+
+// The package in the text of an Android manifest.
+export function packageOf(manifest) {
+  return /<manifest\b[^>]*?\spackage="([^"]+)"/.exec(manifest)?.[1];
+}
+
+// Returns the required fields that are empty, or null when no form matches. The diagnostic report is missing when
+// its field holds something else.
+export function missingFields(body, portPackage) {
   const secs = sections(body);
   const form = detectForm(secs);
   if (!form) return null;
-  return FORMS[form].required.filter((heading) => !filled(secs.get(heading)));
+  return FORMS[form].required.filter((heading) =>
+    (heading === REPORT ? !hasReport(body, portPackage) : !filled(secs.get(heading))));
 }
 
 // True when a distribution of the port offers a renderer of the kind "panvk": Mali GPUs are then supported
@@ -81,21 +101,27 @@ export function supportsMali(spec) {
   return (spec.renderers?.modes ?? []).some((mode) => mode.kind === 'panvk' && offered.has(mode.id));
 }
 
-// The label for the reporter's GPU, or null for an Adreno one. The GPU line of the pasted diagnostic report decides
-// when it names a GPU ("GPU: Adreno (TM) 740 (Qualcomm); ..."); otherwise the form's GPU field does ("Adreno", "Mali
-// or Immortalis (experimental)" where the port supports it, or "Other", with or without more words). The feature form
-// has neither, so a feature request is never labelled.
-export function gpuLabel(secs, mali) {
-  const maliLabel = mali ? LABEL_MALI : LABEL_GPU;
-  const line = /^[ \t]*GPU:(.*)$/m.exec(secs.get('Diagnostic report') ?? '')?.[1] ?? '';
+// The label for the reporter's GPU, or null for an Adreno one or an unknown one. The GPU line of the pasted diagnostic
+// report names it ("GPU: Adreno (TM) 740 (Qualcomm); ..."). A feature request has no report, so it is never labelled.
+export function gpuLabel(body, mali) {
+  const line = /^[ \t]*GPU:(.*)$/m.exec(body ?? '')?.[1] ?? '';
   // Mali first: launchers without the PanVK renderer end its line with "not supported by this port (only Adreno)" too.
   // That ending is also why the other GPUs come before Adreno.
-  if (/mali|immortalis/i.test(line)) return maliLabel;
+  if (/mali|immortalis/i.test(line)) return mali ? LABEL_MALI : LABEL_GPU;
   if (/xclipse|powervr|not supported by this port/i.test(line)) return LABEL_GPU;
-  if (/adreno/i.test(line)) return null;
-  const chosen = secs.get('GPU') ?? '';
-  if (chosen.startsWith('Mali')) return maliLabel;
-  return chosen.startsWith('Other') ? LABEL_GPU : null;
+  return null;
+}
+
+function portPackage() {
+  return packageOf(readFileSync(PORT_MANIFEST, 'utf8'));
+}
+
+async function labelGpu(issue) {
+  if (detectForm(sections(issue.body)) !== 'bug') return;
+  const gpu = gpuLabel(issue.body, supportsMali(JSON.parse(readFileSync(PORT_SPEC, 'utf8'))));
+  if (!gpu) return;
+  await addLabels(issue.number, [gpu]);
+  console.log(`#${issue.number}: GPU other than Adreno; labelled ${gpu}`);
 }
 
 async function api(path, options = {}) {
@@ -138,9 +164,20 @@ function requestText(problem) {
   return `${MARKER}
 ${problem}
 
-Please edit this issue or open a new one using the issue form, so the required fields are filled in. The form is at [New issue](https://github.com/${REPO}/issues/new/choose). Most useful: the **Diagnostic report** from the launcher's Diagnostics page and the **Port version** from the About page.
+Please edit this issue or open a new one using the issue form, so the required fields are filled in. The form is at [New issue](https://github.com/${REPO}/issues/new/choose).
 
 If the fields are not filled in within ${GRACE_DAYS} days, this issue will be closed.`;
+}
+
+// What the comment says about missing fields. The diagnostic report gets its own words, because the field can be
+// filled and still hold no report.
+export function problemText(missing) {
+  const empty = missing.filter((field) => field !== REPORT);
+  const parts = empty.length ? [`The required fields are empty: ${empty.join(', ')}.`] : [];
+  if (missing.includes(REPORT)) {
+    parts.push('The diagnostic report is missing or is not from this port. In the launcher, open **Diagnostics**, tap **Copy diagnostic report**, then edit this issue and paste it there. If you already pasted a crash report, keep it and add the diagnostic report below it.');
+  }
+  return parts.join('\n\n');
 }
 
 async function check() {
@@ -161,20 +198,16 @@ async function check() {
     return;
   }
 
-  const gpu = gpuLabel(secs, supportsMali(JSON.parse(readFileSync(PORT_SPEC, 'utf8'))));
-  if (gpu) {
-    await addLabels(issue.number, [gpu]);
-    console.log(`#${issue.number}: GPU other than Adreno; labelled ${gpu}`);
-  }
+  await labelGpu(issue);
 
-  const missing = missingFields(issue.body);
+  const missing = missingFields(issue.body, portPackage());
   if (missing.length === 0) {
     console.log(`#${issue.number}: ${form} form complete`);
     return;
   }
 
   await addLabels(issue.number, [LABEL_FORM]);
-  await comment(issue.number, requestText(`The required fields are empty: ${missing.join(', ')}.`));
+  await comment(issue.number, requestText(problemText(missing)));
   console.log(`#${issue.number}: ${form} form missing ${missing.join(', ')}; labelled ${LABEL_FORM}`);
 }
 
@@ -183,7 +216,7 @@ async function sweep() {
   const cutoff = Date.now() - GRACE_DAYS * 24 * 60 * 60 * 1000;
   for (const issue of issues ?? []) {
     if (issue.pull_request) continue;
-    if (missingFields(issue.body) === null || missingFields(issue.body).length > 0) {
+    if (missingFields(issue.body, portPackage())?.length !== 0) {
       // Still incomplete: close once our request is older than the grace period.
       const comments = await api(`issues/${issue.number}/comments?per_page=100`);
       const request = (comments ?? []).find((c) => c.body?.includes(MARKER));
@@ -193,7 +226,8 @@ async function sweep() {
         console.log(`#${issue.number}: closed (request older than ${GRACE_DAYS} days)`);
       }
     } else {
-      // Complete now: the reporter edited the body, so take the label off.
+      // Complete now: the reporter edited the body, so take the label off. The report may name the GPU only now.
+      await labelGpu(issue);
       await removeLabel(issue.number, LABEL_FORM);
       console.log(`#${issue.number}: form complete; removed ${LABEL_FORM}`);
     }
