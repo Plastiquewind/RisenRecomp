@@ -2,7 +2,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "port_game.h"
+#include "host64.h"
+#include "menu_shape.h"
 
 /* System DLLs the game imports that the host answers without a file (besides the host's own list in pe.c). */
 const char *const port_game_pseudo_dlls[] = { "" };
@@ -34,6 +37,21 @@ void port_game_frame(void) {}
 void port_game_boot(void) {
     const char *panvk = getenv("VOID_DXVK_PANVK");
     setenv("HOST64_EVENT_LAG", panvk && *panvk == '1' ? "1" : "0", 0);
+}
+
+/* The graphics menu lists only the sizes within 0.01 of four shapes, a table in Game.dll that
+ * gCHudResolutionManager2::BuildResolutions and three copies of the same check read: 16:10, 16:9, 5:4 and 4:3. A 3:2
+ * tablet or a 20:9 phone found no size that fills its screen. The screen's own shape takes the place of 5:4. */
+#define MENU_SHAPES 0x1A0F63520ull
+void port_game_loaded64(void) {
+    const char *w = getenv("VOID_RENDER_WIDTH"), *h = getenv("VOID_RENDER_HEIGHT");   /* the display, set by the host */
+    float *shapes = (float *)void_guest64_mapped(MENU_SHAPES, sizeof menu_shapes);
+    float shape = menu_shape(w ? atoi(w) : 0, h ? atoi(h) : 0);
+    uint64_t page = MENU_SHAPES & ~0xFFFull;
+    if (shape == 0.0f || !shapes || memcmp(shapes, menu_shapes, sizeof menu_shapes)) return;
+    if (void_vm64_protect(page, 0x1000, VOID64_PROT_READ | VOID64_PROT_WRITE)) return;
+    shapes[MENU_SHAPE_5_4] = shape;
+    void_vm64_protect(page, 0x1000, VOID64_PROT_READ);
 }
 
 /* PORT_STATE_* bits; the touch pad shows in PORT_STATE_GAMEPLAY. Without a way to tell, report gameplay. */
