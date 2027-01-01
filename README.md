@@ -225,8 +225,8 @@ The game runs in controller mode, as Steam launches it for a gamepad.
   - A/B/X/Y sit at the bottom right, the d-pad on the left, LT above LB and RT above RB in the top corners, Back and
     Start at the top centre, and the stick clicks LS and RS along the bottom edge. Buttons answer with a short
     vibration.
-  - A quick tap that is not on a button also clicks the mouse at that point, so the game's menus can be used by
-    touch.
+  - The game's menus are worked with the pad's buttons. In controller mode they ignore the mouse, so tapping a menu
+    entry does nothing.
   - The small arrow button at the bottom centre folds the pad away and brings it back. While it is folded, touches
     other than that button do nothing.
 - **On-screen controls** (Controls page) chooses when the pad is shown:
@@ -238,7 +238,7 @@ The game runs in controller mode, as Steam launches it for a gamepad.
   - _Always hidden_: no pad.
 
   With _Always hidden_, the touchscreen is a mouse: one finger moves the pointer, and touching holds the left
-  button.
+  button. The game's menus ignore it in controller mode, so they need a gamepad or a keyboard.
 
 - **On-screen controls opacity** (Controls page) sets how strongly the pad is drawn, from 10 to 100 percent
   (60 by default).
